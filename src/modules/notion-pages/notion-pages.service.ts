@@ -29,7 +29,7 @@ export class NotionPagesService implements OnModuleInit {
   ) { }
 
   private remarksCacheMap = new Map<string, { data: any[]; timestamp: number }>();
-  private readonly REMARKS_CACHE_TTL = 90 * 1000; // 90 seconds in-memory cache
+  private readonly REMARKS_CACHE_TTL = 300 * 1000; // 5 minutes in-memory cache with auto-invalidation
 
   private treeCacheMap = new Map<string, { data: any; timestamp: number }>();
   private readonly TREE_CACHE_TTL = 45 * 1000; // 45 seconds cache for instant tree loading
@@ -1497,10 +1497,12 @@ export class NotionPagesService implements OnModuleInit {
       // Avoids loading full heavy raw rows across all sheets into Node.js RAM (fixes 30s timeout on live)
       const REMARK_KEYWORDS = ['remark', 'feedback', 'comment', 'note'];
 
+      const limitCount = options?.limit || 50;
+
       const rawPages = await this.pageModel.aggregate([
         { $match: pageFilter },
-        { $sort: { updatedAt: -1, createdAt: -1 } },
-        { $limit: 150 },
+        { $sort: { updatedAt: -1 } },
+        { $limit: limitCount },
         {
           $project: {
             title: 1,
@@ -1558,6 +1560,7 @@ export class NotionPagesService implements OnModuleInit {
             from: 'teams',
             localField: 'teamId',
             foreignField: '_id',
+            pipeline: [{ $project: { name: 1 } }],
             as: 'teamDoc',
           },
         },
@@ -1566,10 +1569,11 @@ export class NotionPagesService implements OnModuleInit {
             from: 'users',
             localField: 'assignedMemberId',
             foreignField: '_id',
+            pipeline: [{ $project: { firstName: 1, lastName: 1 } }],
             as: 'memberDoc',
           },
         },
-      ]);
+      ], { allowDiskUse: true });
 
       result = (rawPages || []).map((page: any) => {
         if (!page) return null;
