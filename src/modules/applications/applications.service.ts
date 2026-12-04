@@ -488,7 +488,12 @@ export class ApplicationsService {
       }
 
       const response = await fetch(url, {
-        headers: { 'companyid': OMS_COMPANY_ID }
+        headers: {
+          companyid: OMS_COMPANY_ID,
+          Accept: 'application/json',
+          'User-Agent': 'F2CRM-Server/1.0',
+        },
+        signal: AbortSignal.timeout(20000),
       });
 
       if (!response.ok) {
