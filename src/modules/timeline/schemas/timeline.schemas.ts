@@ -80,3 +80,6 @@ export class Timeline {
 }
 
 export const TimelineSchema = SchemaFactory.createForClass(Timeline);
+
+TimelineSchema.index({ entityId: 1, isDeleted: 1, createdAt: 1 });
+TimelineSchema.index({ 'metadata.omsHistoryId': 1 }, { sparse: true });

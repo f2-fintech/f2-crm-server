@@ -3,7 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
-import { Cron, CronExpression } from '@nestjs/schedule';
+import { Cron } from '@nestjs/schedule';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { Lead, LeadDocument, LeadStatus } from './schemas/lead.schema';
@@ -598,34 +598,108 @@ export class LeadsService {
 
   private isSyncing = false;
 
-  private async fetchWithRetry(url: string, options: any = {}, retries = 2): Promise<Response> {
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        const response = await fetch(url, options);
-        return response;
-      } catch (err: any) {
-        const isNetworkErr =
-          err?.name === 'ConnectTimeoutError' ||
-          err?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
-          err?.cause?.code === 'ECONNRESET' ||
-          err?.cause?.code === 'ETIMEDOUT' ||
-          err?.message?.includes('fetch failed');
+  // Persistent agent lookup cache across sync runs (eliminates get-ticket-with-detail loop calls)
+  private readonly omsAgentCache = new Map<number, string>([
+    [26, 'Manoj Kumar'],
+    [38, 'Rashi Gangwar'],
+    [39, 'Ravish Sharma'],
+    [42, 'Riya Chaddha'],
+    [45, 'Anil'],
+    [61, 'Dharmveer Kumar'],
+    [63, 'Amit Kumar'],
+    [67, 'Gaurav Vaidh'],
+    [74, 'Hirdesh Kumar'],
+    [78, 'Harsh Sharma'],
+    [81, 'Sumit Chaudhary'],
+    [88, 'Sumit Chaudhary'],
+    [90, 'Shivam Agnihotri'],
+    [94, 'Harsh Sharma'],
+    [95, 'Shivam Sharma'],
+    [97, 'Shagun Saini'],
+    [98, 'Shrutika Dubey'],
+    [99, 'Samreen Khan'],
+    [103, 'Sumit Kumar'],
+    [104, 'Aleena Khan'],
+    [105, 'Ankush Yadav'],
+    [106, 'Swati Kumari'],
+    [108, 'Ajay Bariyal'],
+    [109, 'Gungun Singh'],
+    [111, 'Neha Choudhary'],
+    [112, 'Tarun Jauhari'],
+    [114, 'Mohd Shalim'],
+    [119, 'Himansh Kakkar'],
+  ]);
 
-        if (attempt < retries && isNetworkErr) {
-          await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
-          continue;
-        }
-        throw err;
-      }
+  // Circuit breaker state (auto-pauses OMS polling for 10 min after 3 consecutive failures)
+  private omsConsecutiveFailures = 0;
+  private omsCircuitOpenUntil = 0;
+  private readonly OMS_CIRCUIT_THRESHOLD = 3;
+  private readonly OMS_CIRCUIT_COOLDOWN_MS = 10 * 60 * 1000;
+
+  // On-demand detail/history caches & single-flight deduplication (5 minutes TTL)
+  private readonly omsDetailCache = new Map<string, { data: any; timestamp: number }>();
+  private readonly omsHistoryCache = new Map<string, { data: any; timestamp: number }>();
+  private readonly inFlightDetailCalls = new Map<string, Promise<any>>();
+  private readonly inFlightHistoryCalls = new Map<string, Promise<any>>();
+  private readonly OMS_PROXY_CACHE_TTL = 5 * 60 * 1000;
+
+  private recordOmsSuccess() {
+    this.omsConsecutiveFailures = 0;
+    this.omsCircuitOpenUntil = 0;
+  }
+
+  private recordOmsFailure() {
+    this.omsConsecutiveFailures++;
+    if (this.omsConsecutiveFailures >= this.OMS_CIRCUIT_THRESHOLD) {
+      this.omsCircuitOpenUntil = Date.now() + this.OMS_CIRCUIT_COOLDOWN_MS;
+      console.warn(
+        `[OMS Circuit Breaker] Opened for 10 minutes after ${this.omsConsecutiveFailures} consecutive OMS failures.`,
+      );
     }
-    throw new Error(`Failed to fetch ${url} after ${retries} attempts`);
   }
 
   /**
-   * Sync Leads from OMS automatically every 5 minutes
+   * Office-Hours Micro-Delta Sync (runs every 30 min, 9 AM - 9 PM IST only; 0 overnight calls).
+   * - Disabled on dev/office machines unless ENABLE_OMS_CRON=true
+   * - Single PM2 worker guard (only instance 0 executes in cluster mode)
+   * - Never calls get-ticket-with-detail or get-ticket-histories in background
    */
-  @Cron(CronExpression.EVERY_5_MINUTES)
-  async syncOmsLeads(startDate?: string, endDate?: string) {
+  @Cron('*/30 9-21 * * *', { timeZone: 'Asia/Kolkata' })
+  async scheduledSyncOmsLeads() {
+    if (process.env.ENABLE_OMS_CRON === 'false' || process.env.DISABLE_OMS_CRON === 'true') {
+      return;
+    }
+
+    // In PM2 cluster mode, only leader instance 0 runs the cron
+    if (process.env.NODE_APP_INSTANCE && process.env.NODE_APP_INSTANCE !== '0') {
+      return;
+    }
+
+    const appUrl = (process.env.APP_URL || '').toLowerCase();
+    const frontendUrl = (process.env.FRONTEND_URL || '').toLowerCase();
+    const isProductionHost =
+      process.env.ENABLE_OMS_CRON === 'true' ||
+      process.env.NODE_ENV === 'production' ||
+      (Boolean(appUrl) && !appUrl.includes('localhost') && !appUrl.includes('127.0.0.1')) ||
+      (Boolean(frontendUrl) && !frontendUrl.includes('localhost') && !frontendUrl.includes('127.0.0.1'));
+
+    if (!isProductionHost) {
+      return;
+    }
+
+    if (Date.now() < this.omsCircuitOpenUntil) {
+      return;
+    }
+
+    return this.syncOmsLeads(undefined, undefined, { isCron: true });
+  }
+
+  /**
+   * Sync Leads from OMS:
+   * - Automated daytime cron fetches only latest 25 tickets (limit=25) with ZERO child detail/history calls
+   * - Manual POST /leads/sync-oms fetches requested range with limit=100
+   */
+  async syncOmsLeads(startDate?: string, endDate?: string, options?: { isCron?: boolean }) {
     if (this.isSyncing) {
       return { success: false, message: 'Sync already in progress' };
     }
@@ -633,14 +707,16 @@ export class LeadsService {
 
     const OMS_BASE_URL = process.env.OMS_BASE_URL || 'https://admin.f2fintech.in';
     const OMS_COMPANY_ID = process.env.OMS_COMPANY_ID || '101';
+    const isCron = options?.isCron === true;
+    const limit = isCron ? 25 : 100;
 
     try {
-      let url = `${OMS_BASE_URL}/api/v1/get-all-tickets?companyId=${OMS_COMPANY_ID}&page=1&limit=500`;
+      let url = `${OMS_BASE_URL}/api/v1/get-all-tickets?companyId=${OMS_COMPANY_ID}&page=1&limit=${limit}`;
       if (startDate && endDate) {
         url += `&startDate=${startDate}&endDate=${endDate}`;
       }
 
-      const response = await this.fetchWithRetry(url, {
+      const response = await fetch(url, {
         headers: {
           companyid: OMS_COMPANY_ID,
           Accept: 'application/json',
@@ -650,13 +726,46 @@ export class LeadsService {
       });
 
       if (!response.ok) {
+        this.recordOmsFailure();
         throw new Error(`OMS API returned ${response.status}`);
       }
 
+      this.recordOmsSuccess();
       const payload = await response.json();
       const results = payload?.data?.results || [];
 
+      // Bulk-load existing leads in 1 query instead of N sequential findOne calls
+      const ticketIds = results
+        .map((r: any) => r.ticketId || r.ticket_id)
+        .filter((id: any) => id !== null && id !== undefined);
+      const phones = results
+        .map((r: any) => r.customerContact)
+        .filter((p: any) => Boolean(p));
+
+      const orFilters: any[] = [];
+      if (ticketIds.length > 0) orFilters.push({ omsTicketId: { $in: ticketIds } });
+      if (phones.length > 0) orFilters.push({ phone: { $in: phones } });
+
+      const existingLeads = orFilters.length > 0
+        ? await this.leadModel.find({ isDeleted: false, $or: orFilters })
+        : [];
+
+      const byTicketId = new Map<any, LeadDocument>();
+      const byPhone = new Map<string, LeadDocument>();
+      for (const lead of existingLeads) {
+        if (lead.omsTicketId !== undefined && lead.omsTicketId !== null) {
+          byTicketId.set(lead.omsTicketId, lead);
+        }
+        if (lead.phone) {
+          byPhone.set(lead.phone, lead);
+        }
+        if (lead.omsUserId && lead.omsAppliedByName && lead.omsAppliedByName !== 'N/A') {
+          this.omsAgentCache.set(Number(lead.omsUserId), lead.omsAppliedByName);
+        }
+      }
+
       let created = 0;
+      let updated = 0;
       let skipped = 0;
 
       for (const item of results) {
@@ -667,12 +776,9 @@ export class LeadsService {
         }
 
         const omsTicketId = item.ticketId || item.ticket_id || null;
-        let existingLead: any = null;
-        if (omsTicketId) {
-          existingLead = await this.leadModel.findOne({ omsTicketId, isDeleted: false });
-        } else {
-          existingLead = await this.leadModel.findOne({ phone, isDeleted: false });
-        }
+        const existingLead = omsTicketId
+          ? byTicketId.get(omsTicketId) || byPhone.get(phone) || null
+          : byPhone.get(phone) || null;
 
         const omsTicketStatus = item.ticketStatus || item.loanStatus || '';
         const omsApprovedAmount = parseFloat(item.approvedAmount) || 0;
@@ -683,73 +789,31 @@ export class LeadsService {
         const omsLeadType = item.leadType || '';
         const leadSource = item.applicationSource || item.source || item.leadType || 'OMS';
 
-        const agentMap: Record<number, string> = {
-          26: 'Manoj Kumar',
-          38: 'Rashi Gangwar',
-          39: 'Ravish Sharma',
-          42: 'Riya Chaddha',
-          45: 'Anil',
-          61: 'Dharmveer Kumar',
-          63: 'Amit Kumar',
-          67: 'Gaurav Vaidh',
-          74: 'Hirdesh Kumar',
-          78: 'Harsh Sharma',
-          81: 'Sumit Chaudhary',
-          88: 'Sumit Chaudhary',
-          90: 'Shivam Agnihotri',
-          94: 'Harsh Sharma',
-          95: 'Shivam Sharma',
-          97: 'Shagun Saini',
-          98: 'Shrutika Dubey',
-          99: 'Samreen Khan',
-          103: 'Sumit Kumar',
-          104: 'Aleena Khan',
-          105: 'Ankush Yadav',
-          106: 'Swati Kumari',
-          108: 'Ajay Bariyal',
-          109: 'Gungun Singh',
-          111: 'Neha Choudhary',
-          112: 'Tarun Jauhari',
-          114: 'Mohd Shalim',
-          119: 'Himansh Kakkar',
-        };
+        const appliedByNum = item.appliedBy ? Number(item.appliedBy) : null;
+        const omsAppliedByName =
+          (appliedByNum && this.omsAgentCache.get(appliedByNum)) ||
+          (existingLead?.omsAppliedByName && existingLead.omsAppliedByName !== 'N/A'
+            ? existingLead.omsAppliedByName
+            : '') ||
+          (item.appliedByName && item.appliedByName !== 'N/A' ? item.appliedByName : '');
 
-        let omsAppliedByName =
-          item.appliedBy && agentMap[item.appliedBy]
-            ? agentMap[item.appliedBy]
-            : item.appliedByName || '';
-
-        // If appliedByName is still missing, fetch from ticket details dynamically
-        if (!omsAppliedByName && item.appliedBy && omsTicketId) {
-          try {
-            const detailRes = await fetch(`${OMS_BASE_URL}/api/v1/get-ticket-with-detail/${omsTicketId}`, {
-              headers: { companyid: OMS_COMPANY_ID, Accept: 'application/json' },
-              signal: AbortSignal.timeout(4000),
-            });
-            if (detailRes.ok) {
-              const d = await detailRes.json();
-              if (d?.data?.appliedByName && d.data.appliedByName !== 'N/A') {
-                omsAppliedByName = d.data.appliedByName;
-                agentMap[item.appliedBy] = omsAppliedByName;
-              }
-            }
-          } catch {
-            // fallback
-          }
+        if (omsAppliedByName && appliedByNum) {
+          this.omsAgentCache.set(appliedByNum, omsAppliedByName);
         }
 
         if (!existingLead) {
           const leadId = 'L' + Date.now().toString() + Math.floor(Math.random() * 1000);
+          const omsCreatedAt = item.created_at || item.createdAt;
 
           const newLead = new this.leadModel({
             leadId,
             fullName: item.customerName || 'Unknown OMS Lead',
-            phone: phone,
+            phone,
             email: item.customerEmail || '',
             city: item.customerLocation || '',
             loanType: item.loanType || '',
             loanAmount: parseFloat(item.applicationAmount) || 0,
-            leadSource: leadSource,
+            leadSource,
             status: LeadStatus.NEW,
             omsTicketStatus,
             omsApprovedAmount,
@@ -760,7 +824,8 @@ export class LeadsService {
             omsProvider,
             omsTenure,
             omsLeadType,
-          });
+            ...(omsCreatedAt ? { createdAt: new Date(omsCreatedAt) } : {}),
+          } as any);
 
           await newLead.save();
 
@@ -784,37 +849,46 @@ export class LeadsService {
             omsId: String(item.applicationId),
           });
 
-          if (item.ticketId) {
-            await this.syncTicketHistory(item.ticketId, newLead._id, OMS_BASE_URL, OMS_COMPANY_ID);
-          }
-
           created++;
         } else {
-          // Check if ticket status changed before fetching history
-          const statusChanged = existingLead.omsTicketStatus !== omsTicketStatus;
-          existingLead.omsTicketStatus = omsTicketStatus;
-          existingLead.omsApprovedAmount = omsApprovedAmount;
-          existingLead.omsDisbursedAmount = omsDisbursedAmount;
-          existingLead.omsUserId = omsUserId;
-          existingLead.omsTicketId = omsTicketId;
-          if (omsAppliedByName) existingLead.omsAppliedByName = omsAppliedByName;
-          existingLead.omsProvider = omsProvider;
-          existingLead.omsTenure = omsTenure;
-          existingLead.omsLeadType = omsLeadType;
-          if (leadSource) existingLead.leadSource = leadSource;
-          await existingLead.save();
+          const hasChanges =
+            existingLead.omsTicketStatus !== omsTicketStatus ||
+            existingLead.omsApprovedAmount !== omsApprovedAmount ||
+            existingLead.omsDisbursedAmount !== omsDisbursedAmount ||
+            existingLead.omsUserId !== omsUserId ||
+            existingLead.omsTicketId !== omsTicketId ||
+            (Boolean(omsAppliedByName) && existingLead.omsAppliedByName !== omsAppliedByName) ||
+            existingLead.omsProvider !== omsProvider ||
+            existingLead.omsTenure !== omsTenure ||
+            existingLead.omsLeadType !== omsLeadType ||
+            (Boolean(leadSource) && existingLead.leadSource !== leadSource);
 
-          // Only sync history if the ticket status has actually changed
-          if (item.ticketId && statusChanged) {
-            await this.syncTicketHistory(item.ticketId, existingLead._id, OMS_BASE_URL, OMS_COMPANY_ID);
+          if (hasChanges) {
+            existingLead.omsTicketStatus = omsTicketStatus;
+            existingLead.omsApprovedAmount = omsApprovedAmount;
+            existingLead.omsDisbursedAmount = omsDisbursedAmount;
+            existingLead.omsUserId = omsUserId;
+            existingLead.omsTicketId = omsTicketId;
+            if (omsAppliedByName) existingLead.omsAppliedByName = omsAppliedByName;
+            existingLead.omsProvider = omsProvider;
+            existingLead.omsTenure = omsTenure;
+            existingLead.omsLeadType = omsLeadType;
+            if (leadSource) existingLead.leadSource = leadSource;
+            await existingLead.save();
+            updated++;
+          } else {
+            skipped++;
           }
-
-          skipped++;
         }
       }
 
-      return { success: true, created, skipped };
+      if (created > 0 || updated > 0) {
+        this.leadsStatsCache = null;
+      }
+
+      return { success: true, created, updated, skipped };
     } catch (err: any) {
+      this.recordOmsFailure();
       console.warn(`[OMS Sync] Warning during OMS sync: ${err.message}`);
       return { success: false, message: err.message };
     } finally {
@@ -822,45 +896,211 @@ export class LeadsService {
     }
   }
 
-  private async syncTicketHistory(ticketId: number, leadId: any, OMS_BASE_URL: string, OMS_COMPANY_ID: string) {
-    try {
-      // Small pause to prevent burst connection resets against remote server
-      await new Promise((resolve) => setTimeout(resolve, 80));
+  /**
+   * Persist fetched OMS ticket histories into MongoDB timelines in a single bulk operation
+   */
+  private async saveOmsHistoriesToDb(ticketId: string, histories: any[]) {
+    if (!Array.isArray(histories) || histories.length === 0) return;
+    const numericTicketId = Number(ticketId);
+    if (isNaN(numericTicketId)) return;
 
-      const res = await this.fetchWithRetry(
-        `${OMS_BASE_URL}/api/v1/get-ticket-histories/${ticketId}`,
-        {
-          headers: {
-            companyid: OMS_COMPANY_ID,
-            Accept: 'application/json',
-            'User-Agent': 'F2CRM-Server/1.0',
-          },
-          signal: AbortSignal.timeout(10000),
-        },
-        2,
-      );
-      if (!res.ok) return;
-      const json = await res.json();
-      const histories = json?.data || [];
+    const lead = await this.leadModel
+      .findOne({ omsTicketId: numericTicketId, isDeleted: false })
+      .select('_id')
+      .lean();
+    if (!lead?._id) return;
 
-      for (const hist of histories) {
-        if (!hist.id) continue;
-        const exists = await this.timelineModel.findOne({ 'metadata.omsHistoryId': hist.id });
-        if (!exists) {
-          await this.timelineModel.create({
-            timelineId: 'T' + Date.now().toString() + Math.floor(Math.random() * 1000),
-            entityType: TimelineType.LEAD,
-            entityId: leadId,
-            action: TimelineAction.ACTIVITY,
-            title: 'OMS Action',
-            description: hist.action || 'Ticket updated',
-            metadata: { omsHistoryId: hist.id, source: 'OMS' },
-            createdAt: hist.created_at ? new Date(hist.created_at) : new Date(),
-          } as any);
+    const validHistories = histories.filter((h) => h && h.id !== undefined && h.id !== null);
+    if (validHistories.length === 0) return;
+
+    const histIds = validHistories.map((h) => h.id);
+    const existing = await this.timelineModel
+      .find({ 'metadata.omsHistoryId': { $in: histIds } })
+      .select('metadata.omsHistoryId')
+      .lean();
+
+    const existingSet = new Set(existing.map((e: any) => e?.metadata?.omsHistoryId));
+    const nowTs = Date.now();
+    const toInsert = validHistories
+      .filter((h) => !existingSet.has(h.id))
+      .map((h, idx) => ({
+        timelineId: `T${nowTs}-${h.id}-${idx}-${Math.floor(Math.random() * 1000)}`,
+        entityType: TimelineType.LEAD,
+        entityId: lead._id,
+        action: TimelineAction.ACTIVITY,
+        title: 'OMS Action',
+        description: h.action || 'Ticket updated',
+        metadata: { omsHistoryId: h.id, user_name: h.user_name || '', source: 'OMS' },
+        createdAt: h.created_at ? new Date(h.created_at) : new Date(),
+      }));
+
+    if (toInsert.length > 0) {
+      await this.timelineModel.insertMany(toInsert, { ordered: false }).catch(() => {});
+    }
+  }
+
+  private async fetchOmsEndpointWithFallback(path: string): Promise<{ status: number; data: any }> {
+    const baseUrl = process.env.OMS_BASE_URL || 'https://admin.f2fintech.in';
+    const companyId = process.env.OMS_COMPANY_ID || '101';
+
+    const parseJsonSafe = async (res: Response) => {
+      const ct = res.headers.get('content-type') || '';
+      return ct.includes('application/json') ? res.json() : null;
+    };
+
+    const response = await fetch(`${baseUrl}${path}`, {
+      headers: { companyid: companyId, Accept: 'application/json', 'User-Agent': 'F2CRM-Server/1.0' },
+      signal: AbortSignal.timeout(15000),
+    });
+    let data = await parseJsonSafe(response);
+
+    if (response.status === 404 || (data && !data?.data && data?.statusCode === 404)) {
+      const fallbackId = companyId === '101' ? '6' : '101';
+      const alt = await fetch(`${baseUrl}${path}`, {
+        headers: { companyid: fallbackId, Accept: 'application/json', 'User-Agent': 'F2CRM-Server/1.0' },
+        signal: AbortSignal.timeout(15000),
+      });
+      const altData = await parseJsonSafe(alt);
+      if (altData?.data) {
+        return { status: alt.status, data: altData };
+      }
+    }
+
+    return { status: response.status, data };
+  }
+
+  /**
+   * 100% On-Demand OMS History:
+   * 1) Instant (<15ms) return from RAM cache or MongoDB `timelines` if already synced
+   * 2) Fetches remote OMS only on first visit or explicit Refresh (?refresh=true), then persists to MongoDB
+   */
+  async getOmsHistory(ticketId: string, refresh = false) {
+    const now = Date.now();
+    if (!refresh) {
+      const cached = this.omsHistoryCache.get(ticketId);
+      if (cached && now - cached.timestamp < this.OMS_PROXY_CACHE_TTL) {
+        return cached.data;
+      }
+
+      // DB-first instant lookup from MongoDB timelines (avoids waiting on slow remote OMS)
+      const numericTicketId = Number(ticketId);
+      if (!isNaN(numericTicketId)) {
+        const lead = await this.leadModel
+          .findOne({ omsTicketId: numericTicketId, isDeleted: false })
+          .select('_id')
+          .lean();
+
+        if (lead?._id) {
+          const dbItems = await this.timelineModel
+            .find({
+              entityId: { $in: [lead._id, lead._id.toString()] },
+              'metadata.omsHistoryId': { $exists: true },
+              isDeleted: false,
+            })
+            .sort({ createdAt: 1 })
+            .lean();
+
+          if (dbItems.length > 0) {
+            const dbPayload = {
+              success: true,
+              source: 'crm_db',
+              data: dbItems.map((t: any) => ({
+                id: t.metadata?.omsHistoryId,
+                action: t.description || t.title,
+                user_name: t.metadata?.user_name || '',
+                created_at: t.createdAt,
+              })),
+            };
+            if (this.omsHistoryCache.size > 500) this.omsHistoryCache.clear();
+            this.omsHistoryCache.set(ticketId, { data: dbPayload, timestamp: now });
+            return dbPayload;
+          }
         }
       }
-    } catch (err: any) {
-      console.warn(`[OMS Sync] Could not sync history for ticket ${ticketId}: ${err?.message || err}`);
     }
+
+    const inFlight = this.inFlightHistoryCalls.get(ticketId);
+    if (inFlight && !refresh) {
+      return inFlight;
+    }
+
+    const promise = (async () => {
+      try {
+        const { status, data } = await this.fetchOmsEndpointWithFallback(`/api/v1/get-ticket-histories/${ticketId}`);
+
+        if (data?.data && Array.isArray(data.data) && data.data.length > 0) {
+          this.saveOmsHistoriesToDb(ticketId, data.data).catch(() => {});
+          if (this.omsHistoryCache.size > 500) this.omsHistoryCache.clear();
+          this.omsHistoryCache.set(ticketId, { data, timestamp: Date.now() });
+        }
+
+        return data || { success: false, data: [], message: `OMS returned status ${status}` };
+      } catch (error: any) {
+        return { success: false, message: error.message };
+      } finally {
+        this.inFlightHistoryCalls.delete(ticketId);
+      }
+    })();
+
+    this.inFlightHistoryCalls.set(ticketId, promise);
+    return promise;
+  }
+
+  /**
+   * 100% On-Demand OMS Detail (5-minute cache + single-flight deduplication + MongoDB write-back)
+   */
+  async getOmsDetail(ticketId: string, refresh = false) {
+    const now = Date.now();
+    if (!refresh) {
+      const cached = this.omsDetailCache.get(ticketId);
+      if (cached && now - cached.timestamp < this.OMS_PROXY_CACHE_TTL) {
+        return cached.data;
+      }
+    }
+
+    const inFlight = this.inFlightDetailCalls.get(ticketId);
+    if (inFlight && !refresh) {
+      return inFlight;
+    }
+
+    const promise = (async () => {
+      try {
+        const { status, data } = await this.fetchOmsEndpointWithFallback(`/api/v1/get-ticket-with-detail/${ticketId}`);
+
+        // Write-back live OMS status & agent details to MongoDB whenever user checks live status
+        if (data?.data) {
+          const d = data.data;
+          const numericTicketId = Number(ticketId);
+          const updateFields: any = {};
+          if (d.ticketStatus || d.loanStatus) updateFields.omsTicketStatus = d.ticketStatus || d.loanStatus;
+          if (d.approvedAmount !== undefined) updateFields.omsApprovedAmount = parseFloat(d.approvedAmount) || 0;
+          if (d.disbursedAmount !== undefined) updateFields.omsDisbursedAmount = parseFloat(d.disbursedAmount) || 0;
+          if (d.appliedByName && d.appliedByName !== 'N/A') updateFields.omsAppliedByName = d.appliedByName;
+          if (d.applicationProvider || d.provider) updateFields.omsProvider = d.applicationProvider || d.provider;
+          if (d.applicationTenure !== undefined) updateFields.omsTenure = parseInt(d.applicationTenure) || 0;
+          if (d.leadType) updateFields.omsLeadType = d.leadType;
+
+          if (Object.keys(updateFields).length > 0 && !isNaN(numericTicketId)) {
+            this.leadModel
+              .updateMany({ omsTicketId: numericTicketId, isDeleted: false }, { $set: updateFields })
+              .exec()
+              .catch(() => {});
+            this.leadsStatsCache = null;
+          }
+
+          if (this.omsDetailCache.size > 500) this.omsDetailCache.clear();
+          this.omsDetailCache.set(ticketId, { data, timestamp: Date.now() });
+        }
+
+        return data || { success: false, message: `OMS returned status ${status}` };
+      } catch (error: any) {
+        return { success: false, message: error.message };
+      } finally {
+        this.inFlightDetailCalls.delete(ticketId);
+      }
+    })();
+
+    this.inFlightDetailCalls.set(ticketId, promise);
+    return promise;
   }
 }

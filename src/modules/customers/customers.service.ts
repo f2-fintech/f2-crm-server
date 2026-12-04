@@ -492,7 +492,12 @@ export class CustomersService {
       const OMS_COMPANY_ID = process.env.OMS_COMPANY_ID || '101';
       try {
         const response = await fetch(`${OMS_BASE_URL}/api/v1/get-customer-full-details/${customer.omsId}`, {
-          headers: { 'companyid': OMS_COMPANY_ID }
+          headers: {
+            companyid: OMS_COMPANY_ID,
+            Accept: 'application/json',
+            'User-Agent': 'F2CRM-Server/1.0',
+          },
+          signal: AbortSignal.timeout(15000),
         });
         if (response.ok) {
           omsData = await response.json();

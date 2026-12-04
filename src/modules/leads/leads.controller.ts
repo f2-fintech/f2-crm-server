@@ -63,60 +63,18 @@ export class LeadsController {
   }
 
   @Get('oms/history/:ticketId')
-  async getOmsHistory(@Param('ticketId') ticketId: string) {
-    try {
-      const baseUrl = process.env.OMS_BASE_URL || 'https://admin.f2fintech.in';
-      const companyId = process.env.OMS_COMPANY_ID || '101';
-      let response = await fetch(`${baseUrl}/api/v1/get-ticket-histories/${ticketId}`, {
-        headers: { companyid: companyId, Accept: 'application/json', 'User-Agent': 'F2CRM-Server/1.0' },
-        signal: AbortSignal.timeout(10000),
-      });
-      let data = await response.json();
-
-      if ((!data?.data || data.statusCode === 404)) {
-        const fallbackId = companyId === '101' ? '6' : '101';
-        const altResponse = await fetch(`${baseUrl}/api/v1/get-ticket-histories/${ticketId}`, {
-          headers: { companyid: fallbackId, Accept: 'application/json', 'User-Agent': 'F2CRM-Server/1.0' },
-          signal: AbortSignal.timeout(10000),
-        });
-        const altData = await altResponse.json();
-        if (altData?.data && Array.isArray(altData.data)) {
-          data = altData;
-        }
-      }
-
-      return data;
-    } catch (error) {
-      return { success: false, message: error.message };
-    }
+  getOmsHistory(
+    @Param('ticketId') ticketId: string,
+    @Query('refresh') refresh?: string,
+  ) {
+    return this.leadsService.getOmsHistory(ticketId, refresh === 'true');
   }
 
   @Get('oms/detail/:ticketId')
-  async getOmsDetail(@Param('ticketId') ticketId: string) {
-    try {
-      const baseUrl = process.env.OMS_BASE_URL || 'https://admin.f2fintech.in';
-      const companyId = process.env.OMS_COMPANY_ID || '101';
-      let response = await fetch(`${baseUrl}/api/v1/get-ticket-with-detail/${ticketId}`, {
-        headers: { companyid: companyId, Accept: 'application/json', 'User-Agent': 'F2CRM-Server/1.0' },
-        signal: AbortSignal.timeout(10000),
-      });
-      let data = await response.json();
-
-      if ((!data?.data || data.statusCode === 404)) {
-        const fallbackId = companyId === '101' ? '6' : '101';
-        const alt = await fetch(`${baseUrl}/api/v1/get-ticket-with-detail/${ticketId}`, {
-          headers: { companyid: fallbackId, Accept: 'application/json', 'User-Agent': 'F2CRM-Server/1.0' },
-          signal: AbortSignal.timeout(10000),
-        });
-        const altData = await alt.json();
-        if (altData?.data) {
-          data = altData;
-        }
-      }
-
-      return data;
-    } catch (error) {
-      return { success: false, message: error.message };
-    }
+  getOmsDetail(
+    @Param('ticketId') ticketId: string,
+    @Query('refresh') refresh?: string,
+  ) {
+    return this.leadsService.getOmsDetail(ticketId, refresh === 'true');
   }
 }
