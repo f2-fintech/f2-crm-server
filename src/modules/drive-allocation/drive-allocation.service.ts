@@ -74,6 +74,7 @@ export class DriveAllocationService {
   // Local disk cache folder (keeps 0 unallocated rows in MongoDB Atlas)
   private readonly cacheDir = path.join(process.cwd(), 'data', 'drive-cache');
   private readonly memoryCache = new Map<string, CachedFileData>();
+  private readonly inFlightFileLoads = new Map<string, Promise<CachedFileData>>();
 
   public readonly fileTrueCounts: Record<string, number> = {
     '1SWv9g0jGqXn_-uNPE3tlIFheur26cVDC35wlpUA7OwM': 562200, // NEET
@@ -568,9 +569,40 @@ export class DriveAllocationService {
     forceRefresh = false,
   ): Promise<CachedFileData> {
     if (!forceRefresh && this.memoryCache.has(fileId)) {
-      return this.memoryCache.get(fileId)!;
+      const hit = this.memoryCache.get(fileId)!;
+      // Refresh LRU insertion order
+      this.memoryCache.delete(fileId);
+      this.memoryCache.set(fileId, hit);
+      return hit;
     }
 
+    if (!forceRefresh && this.inFlightFileLoads.has(fileId)) {
+      return await this.inFlightFileLoads.get(fileId)!;
+    }
+
+    const loadPromise = this.executeLoadFileCachedData(fileId, forceRefresh);
+    this.inFlightFileLoads.set(fileId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      this.inFlightFileLoads.delete(fileId);
+    }
+  }
+
+  private setBoundedMemoryCache(fileId: string, data: CachedFileData) {
+    if (this.memoryCache.has(fileId)) {
+      this.memoryCache.delete(fileId);
+    } else if (this.memoryCache.size >= 3) {
+      const oldestKey = this.memoryCache.keys().next().value;
+      if (oldestKey) this.memoryCache.delete(oldestKey);
+    }
+    this.memoryCache.set(fileId, data);
+  }
+
+  private async executeLoadFileCachedData(
+    fileId: string,
+    forceRefresh = false,
+  ): Promise<CachedFileData> {
     if (!fs.existsSync(this.cacheDir)) {
       fs.mkdirSync(this.cacheDir, { recursive: true });
     }
@@ -580,7 +612,7 @@ export class DriveAllocationService {
       try {
         const fileContent = fs.readFileSync(cacheFilePath, 'utf8');
         const parsed: CachedFileData = JSON.parse(fileContent);
-        this.memoryCache.set(fileId, parsed);
+        this.setBoundedMemoryCache(fileId, parsed);
         return parsed;
       } catch (err: any) {
         this.logger.warn(
@@ -695,7 +727,7 @@ export class DriveAllocationService {
       this.logger.warn(`Failed writing disk cache for ${fileId}: ${err.message}`);
     }
 
-    this.memoryCache.set(fileId, cachedData);
+    this.setBoundedMemoryCache(fileId, cachedData);
 
     // Update DriveSource file counts
     const allocated = await this.getAllocatedCount(fileId);
