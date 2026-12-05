@@ -46,6 +46,44 @@ export interface CallLogItem {
   meeting_id?: string | null;
 }
 
+export interface AgentLeaderboardItem {
+  rank: number;
+  id: string;
+  name: string;
+  code: string;
+  totalCalls: number;
+  answeredCalls: number;
+  unansweredCalls: number;
+  connectRate: number;
+  talkTimeSeconds: number;
+  talkTimeFormatted: string;
+  avgDurationSeconds: number;
+  avgDurationFormatted: string;
+  remarksCount: number;
+  score: number;
+}
+
+export interface PerformanceSheetRow {
+  sn: number;
+  agentName: string;
+  agentId: string;
+  offered: number;
+  connected: number;
+  missed: number;
+  connectRate: number;
+  totalTalkSeconds: number;
+  totalTalk: string;
+  loginTime: string;
+  logoutTime: string;
+  loginHrsSeconds: number;
+  loginHrs: string;
+  idleTimeSeconds: number;
+  idleTime: string;
+  remarksCount: number;
+  rank: number | null;
+  score: number;
+}
+
 @Injectable()
 export class DialerService {
   private readonly logger = new Logger(DialerService.name);
@@ -70,6 +108,72 @@ export class DialerService {
 
   private getProcessId(): number {
     return Number(process.env.DIALER_PROCESS_ID) || 14;
+  }
+
+  private parseDurationSeconds(raw?: string | null): number {
+    if (!raw) return 0;
+    const str = String(raw).trim();
+    if (!str || str === '0' || str === '00:00:00' || str === '--') return 0;
+
+    if (str.includes(':')) {
+      const parts = str.split(':').map((p) => Number(p.trim()));
+      if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+      if (parts.length === 3) {
+        return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      }
+      if (parts.length === 2) {
+        return parts[0] * 60 + parts[1];
+      }
+    }
+
+    const numeric = Number(str);
+    return Number.isFinite(numeric) && numeric > 0 ? Math.round(numeric) : 0;
+  }
+
+  private formatDurationHMS(totalSeconds: number): string {
+    const safe = Math.max(0, Math.round(totalSeconds));
+    const hrs = Math.floor(safe / 3600);
+    const mins = Math.floor((safe % 3600) / 60);
+    const secs = safe % 60;
+    return [hrs, mins, secs]
+      .map((v) => String(v).padStart(2, '0'))
+      .join(':');
+  }
+
+  private parseCallTimestampMs(raw?: string | null): number | null {
+    if (!raw) return null;
+    const str = String(raw).trim();
+    if (!str || str === '--' || str === '0000-00-00 00:00:00') return null;
+    const normalized = str.includes(' ') && !str.includes('T')
+      ? str.replace(' ', 'T')
+      : str;
+    const parsed = Date.parse(normalized);
+    if (Number.isFinite(parsed)) return parsed;
+    const dmyMatch = str.match(
+      /^(\d{2})[-/](\d{2})[-/](\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/,
+    );
+    if (dmyMatch) {
+      const [, dd, mm, yyyy, hh, mi, ss] = dmyMatch;
+      const ms = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}`);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    return null;
+  }
+
+  private formatClockHMS(raw?: string | null, ms?: number | null): string {
+    if (raw) {
+      const timeMatch = String(raw).match(/(\d{2}:\d{2}:\d{2})/);
+      if (timeMatch && timeMatch[1] !== '00:00:00') {
+        return timeMatch[1];
+      }
+    }
+    if (ms && Number.isFinite(ms)) {
+      const d = new Date(ms);
+      return [d.getHours(), d.getMinutes(), d.getSeconds()]
+        .map((v) => String(v).padStart(2, '0'))
+        .join(':');
+    }
+    return '00:00:00';
   }
 
   /**
@@ -117,11 +221,19 @@ export class DialerService {
       employeeId?: string;
       dialerExtension?: string;
     }[];
+    leaderboard?: AgentLeaderboardItem[];
+    performanceSheet?: PerformanceSheetRow[];
     stats: {
       totalCalls: number;
       answeredCalls: number;
       unansweredCalls: number;
       uniqueAgents: number;
+      totalTalkTimeSeconds: number;
+      totalTalkTimeFormatted: string;
+      connectRate: number;
+      highestConnectedAgent?: AgentLeaderboardItem | null;
+      highestTalkTimeAgent?: AgentLeaderboardItem | null;
+      topPerformer?: AgentLeaderboardItem | null;
     };
   }> {
     try {
@@ -222,38 +334,243 @@ export class DialerService {
             return false;
           });
 
-      // Calculate summary metrics for filtered logs
+      // Calculate summary metrics and agent performance leaderboard for filtered logs
       let answered = 0;
       let unanswered = 0;
+      let totalTalkTimeSeconds = 0;
       const agents = new Set<string>();
+      const agentStatsMap = new Map<
+        string,
+        {
+          id: string;
+          name: string;
+          code: string;
+          totalCalls: number;
+          answeredCalls: number;
+          unansweredCalls: number;
+          talkTimeSeconds: number;
+          remarksCount: number;
+          firstCallMs: number | null;
+          firstCallRaw: string;
+          lastCallMs: number | null;
+          lastCallRaw: string;
+        }
+      >();
 
       for (const log of logs) {
-        const agKey = (
-          log.employee_code ||
-          log.agent_name ||
-          log.extension_no ||
-          ''
-        ).trim();
+        const rawCode = (log.agent_name || log.extension_no || '').trim();
+        const rawName = (log.employee_code || '').trim();
+        const agKey = (rawName || rawCode).trim();
         if (agKey) agents.add(agKey);
-        const durationSec =
-          log.call_duration || log.crm_duration || '00:00:00';
-        if (durationSec !== '00:00:00' && durationSec !== '0') {
+
+        const durationStr = log.call_duration || log.crm_duration || '00:00:00';
+        const callSeconds = this.parseDurationSeconds(durationStr);
+        const isConnected =
+          callSeconds > 0 ||
+          (durationStr !== '00:00:00' && durationStr !== '0' && Boolean(durationStr.trim()));
+
+        if (isConnected) {
           answered++;
+          totalTalkTimeSeconds += callSeconds;
         } else {
           unanswered++;
         }
+
+        const hasRemarkOrDisp = Boolean(
+          (log.Remark && log.Remark.trim() && log.Remark.trim() !== '--') ||
+            (log.feedback && log.feedback.trim() && log.feedback.trim() !== '--') ||
+            (log.disposition && log.disposition.trim() && log.disposition.trim() !== '--'),
+        );
+
+        const startRaw = (log.start_time || '').trim();
+        const endRaw = (log.end_time || log.start_time || '').trim();
+        const startMs = this.parseCallTimestampMs(startRaw);
+        const endMs = this.parseCallTimestampMs(endRaw) ?? startMs;
+
+        if (agKey) {
+          const mapKey = agKey.toLowerCase();
+          let entry = agentStatsMap.get(mapKey);
+          if (!entry) {
+            entry = {
+              id: rawCode || rawName,
+              name: rawName || (rawCode ? `Agent ${rawCode}` : 'Unknown Agent'),
+              code: rawCode,
+              totalCalls: 0,
+              answeredCalls: 0,
+              unansweredCalls: 0,
+              talkTimeSeconds: 0,
+              remarksCount: 0,
+              firstCallMs: startMs,
+              firstCallRaw: startRaw,
+              lastCallMs: endMs,
+              lastCallRaw: endRaw,
+            };
+            agentStatsMap.set(mapKey, entry);
+          } else {
+            if (startMs !== null && (entry.firstCallMs === null || startMs < entry.firstCallMs)) {
+              entry.firstCallMs = startMs;
+              entry.firstCallRaw = startRaw;
+            }
+            if (endMs !== null && (entry.lastCallMs === null || endMs > entry.lastCallMs)) {
+              entry.lastCallMs = endMs;
+              entry.lastCallRaw = endRaw;
+            }
+          }
+          if (!entry.code && rawCode) entry.code = rawCode;
+          entry.totalCalls += 1;
+          if (isConnected) {
+            entry.answeredCalls += 1;
+            entry.talkTimeSeconds += callSeconds;
+          } else {
+            entry.unansweredCalls += 1;
+          }
+          if (hasRemarkOrDisp) {
+            entry.remarksCount += 1;
+          }
+        }
       }
+
+      const leaderboard: AgentLeaderboardItem[] = Array.from(agentStatsMap.values())
+        .map((ag) => {
+          const connectRate =
+            ag.totalCalls > 0
+              ? Math.round((ag.answeredCalls / ag.totalCalls) * 100)
+              : 0;
+          const avgDurationSeconds =
+            ag.answeredCalls > 0
+              ? Math.round(ag.talkTimeSeconds / ag.answeredCalls)
+              : 0;
+          const score =
+            ag.answeredCalls * 10 +
+            Math.round(ag.talkTimeSeconds / 60) * 2 +
+            ag.remarksCount;
+
+          return {
+            rank: 0,
+            id: ag.id,
+            name: ag.name,
+            code: ag.code,
+            totalCalls: ag.totalCalls,
+            answeredCalls: ag.answeredCalls,
+            unansweredCalls: ag.unansweredCalls,
+            connectRate,
+            talkTimeSeconds: ag.talkTimeSeconds,
+            talkTimeFormatted: this.formatDurationHMS(ag.talkTimeSeconds),
+            avgDurationSeconds,
+            avgDurationFormatted: this.formatDurationHMS(avgDurationSeconds),
+            remarksCount: ag.remarksCount,
+            score,
+          };
+        })
+        .sort(
+          (a, b) =>
+            b.score - a.score ||
+            b.answeredCalls - a.answeredCalls ||
+            b.talkTimeSeconds - a.talkTimeSeconds,
+        )
+        .map((ag, idx) => ({ ...ag, rank: idx + 1 }));
+
+      const highestConnectedAgent =
+        leaderboard.length > 0
+          ? [...leaderboard].sort(
+              (a, b) =>
+                b.answeredCalls - a.answeredCalls ||
+                b.talkTimeSeconds - a.talkTimeSeconds,
+            )[0]
+          : null;
+
+      const highestTalkTimeAgent =
+        leaderboard.length > 0
+          ? [...leaderboard].sort(
+              (a, b) =>
+                b.talkTimeSeconds - a.talkTimeSeconds ||
+                b.answeredCalls - a.answeredCalls,
+            )[0]
+          : null;
+
+      const topPerformer = leaderboard.length > 0 ? leaderboard[0] : null;
+      const connectRate =
+        logs.length > 0 ? Math.round((answered / logs.length) * 100) : 0;
+
+      // Build Agent-wise Performance Sheet directly from Dialer logs (sorted by Top Performer rank)
+      const leaderboardByKey = new Map<string, AgentLeaderboardItem>();
+      for (const item of leaderboard) {
+        leaderboardByKey.set(`${item.name.toLowerCase()}__${item.code.toLowerCase()}`, item);
+        leaderboardByKey.set(item.name.toLowerCase(), item);
+      }
+
+      const rawSheetRows: Omit<PerformanceSheetRow, 'sn'>[] = Array.from(
+        agentStatsMap.values(),
+      ).map((stat) => {
+        const lbItem =
+          leaderboardByKey.get(`${stat.name.toLowerCase()}__${stat.code.toLowerCase()}`) ||
+          leaderboardByKey.get(stat.name.toLowerCase());
+
+        const totalTalkSeconds = stat.talkTimeSeconds || 0;
+        const loginHrsSeconds =
+          stat.firstCallMs !== null &&
+          stat.lastCallMs !== null &&
+          stat.lastCallMs >= stat.firstCallMs
+            ? Math.round((stat.lastCallMs - stat.firstCallMs) / 1000)
+            : 0;
+        const idleTimeSeconds = Math.max(0, loginHrsSeconds - totalTalkSeconds);
+        const agentConnectRate =
+          stat.totalCalls > 0
+            ? Math.round((stat.answeredCalls / stat.totalCalls) * 100)
+            : 0;
+
+        return {
+          agentName: stat.name.toUpperCase(),
+          agentId: stat.code || '--',
+          offered: stat.totalCalls,
+          connected: stat.answeredCalls,
+          missed: stat.unansweredCalls,
+          connectRate: agentConnectRate,
+          totalTalkSeconds,
+          totalTalk: this.formatDurationHMS(totalTalkSeconds),
+          loginTime: this.formatClockHMS(stat.firstCallRaw, stat.firstCallMs),
+          logoutTime: this.formatClockHMS(stat.lastCallRaw, stat.lastCallMs),
+          loginHrsSeconds,
+          loginHrs: this.formatDurationHMS(loginHrsSeconds),
+          idleTimeSeconds,
+          idleTime: this.formatDurationHMS(idleTimeSeconds),
+          remarksCount: stat.remarksCount,
+          rank: lbItem?.rank ?? null,
+          score: lbItem?.score ?? 0,
+        };
+      });
+
+      rawSheetRows.sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.connected - a.connected ||
+          b.totalTalkSeconds - a.totalTalkSeconds ||
+          a.agentName.localeCompare(b.agentName),
+      );
+
+      const performanceSheet: PerformanceSheetRow[] = rawSheetRows.map((row, idx) => ({
+        sn: idx + 1,
+        ...row,
+      }));
 
       return {
         success: true,
         total: logs.length,
         data: logs,
         teamMembers,
+        leaderboard,
+        performanceSheet,
         stats: {
           totalCalls: logs.length,
           answeredCalls: answered,
           unansweredCalls: unanswered,
           uniqueAgents: agents.size,
+          totalTalkTimeSeconds,
+          totalTalkTimeFormatted: this.formatDurationHMS(totalTalkTimeSeconds),
+          connectRate,
+          highestConnectedAgent,
+          highestTalkTimeAgent,
+          topPerformer,
         },
       };
     } catch (err: any) {

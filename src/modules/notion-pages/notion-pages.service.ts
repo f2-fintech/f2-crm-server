@@ -53,6 +53,65 @@ export class NotionPagesService implements OnModuleInit {
     this.treeCacheMap.clear();
   }
 
+  private buildNonEmptyFieldExpr(
+    rowVar: string,
+    field: string,
+    emptyValues: string[],
+  ) {
+    return {
+      $not: {
+        $in: [
+          {
+            $toLower: {
+              $trim: {
+                input: {
+                  $convert: {
+                    input: `$$${rowVar}.${field}`,
+                    to: 'string',
+                    onError: '',
+                    onNull: '',
+                  },
+                },
+              },
+            },
+          },
+          emptyValues,
+        ],
+      },
+    };
+  }
+
+  private buildWorkedRowCond(rowVar: string) {
+    const emptyDispValues = [
+      '',
+      '-',
+      '—',
+      'null',
+      'undefined',
+      'pending',
+      'select',
+      'select...',
+      'select disposition',
+      'none',
+      'n/a',
+      'na',
+    ];
+    const emptyNoteValues = ['', '-', '—', 'null', 'undefined', 'none', 'n/a', 'na'];
+
+    return {
+      $or: [
+        this.buildNonEmptyFieldExpr(rowVar, 'disposition', emptyDispValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'Disposition', emptyDispValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'feedback_notes', emptyNoteValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'remarks', emptyNoteValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'Remarks', emptyNoteValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'feedback', emptyNoteValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'notes', emptyNoteValues),
+        this.buildNonEmptyFieldExpr(rowVar, 'Notes', emptyNoteValues),
+      ],
+    };
+  }
+
   async onModuleInit() {
     try {
       console.log('Building NotionPage indexes for performance...');
@@ -1499,87 +1558,97 @@ export class NotionPagesService implements OnModuleInit {
 
       const limitCount = options?.limit || 50;
 
-      const rawPages = await this.pageModel.aggregate([
-        { $match: pageFilter },
-        { $sort: { updatedAt: -1 } },
-        { $limit: limitCount },
-        {
-          $project: {
-            title: 1,
-            columns: 1,
-            createdAt: 1,
-            updatedAt: 1,
-            teamId: 1,
-            assignedMemberId: 1,
-            totalRows: { $size: { $ifNull: ['$rows', []] } },
-            workedRows: {
-              $filter: {
-                input: { $ifNull: ['$rows', []] },
-                as: 'row',
-                cond: {
-                  $or: [
-                    {
-                      $and: [
-                        { $ne: ['$$row.disposition', null] },
-                        { $ne: ['$$row.disposition', ''] },
-                        { $ne: ['$$row.disposition', '-'] },
-                      ],
-                    },
-                    {
-                      $and: [
-                        { $ne: ['$$row.feedback_notes', null] },
-                        { $ne: ['$$row.feedback_notes', ''] },
-                        { $ne: ['$$row.feedback_notes', '-'] },
-                      ],
-                    },
-                  ],
+      const [rawPages, allTeams] = await Promise.all([
+        this.pageModel.aggregate([
+          { $match: pageFilter },
+          { $sort: { updatedAt: -1 } },
+          { $limit: limitCount },
+          {
+            $project: {
+              title: 1,
+              columns: 1,
+              createdAt: 1,
+              updatedAt: 1,
+              teamId: 1,
+              assignedMemberId: 1,
+              totalRows: { $size: { $ifNull: ['$rows', []] } },
+              workedRows: {
+                $filter: {
+                  input: { $ifNull: ['$rows', []] },
+                  as: 'row',
+                  cond: this.buildWorkedRowCond('row'),
                 },
               },
+              previewRows: {
+                $slice: [{ $ifNull: ['$rows', []] }, 50],
+              },
             },
-            previewRows: {
-              $slice: [{ $ifNull: ['$rows', []] }, 50],
+          },
+          {
+            $project: {
+              title: 1,
+              columns: 1,
+              createdAt: 1,
+              updatedAt: 1,
+              teamId: 1,
+              assignedMemberId: 1,
+              totalRows: 1,
+              remarksFilled: { $size: '$workedRows' },
+              workedSlice: { $slice: ['$workedRows', 100] },
+              previewRows: 1,
             },
           },
-        },
-        {
-          $project: {
-            title: 1,
-            columns: 1,
-            createdAt: 1,
-            updatedAt: 1,
-            teamId: 1,
-            assignedMemberId: 1,
-            totalRows: 1,
-            remarksFilled: { $size: '$workedRows' },
-            workedSlice: { $slice: ['$workedRows', 100] },
-            previewRows: 1,
+          {
+            $lookup: {
+              from: 'teams',
+              localField: 'teamId',
+              foreignField: '_id',
+              pipeline: [{ $project: { name: 1 } }],
+              as: 'teamDoc',
+            },
           },
-        },
-        {
-          $lookup: {
-            from: 'teams',
-            localField: 'teamId',
-            foreignField: '_id',
-            pipeline: [{ $project: { name: 1 } }],
-            as: 'teamDoc',
+          {
+            $lookup: {
+              from: 'users',
+              localField: 'assignedMemberId',
+              foreignField: '_id',
+              pipeline: [{ $project: { firstName: 1, lastName: 1, teamId: 1 } }],
+              as: 'memberDoc',
+            },
           },
-        },
-        {
-          $lookup: {
-            from: 'users',
-            localField: 'assignedMemberId',
-            foreignField: '_id',
-            pipeline: [{ $project: { firstName: 1, lastName: 1 } }],
-            as: 'memberDoc',
-          },
-        },
-      ], { allowDiskUse: true });
+        ], { allowDiskUse: true }),
+        this.teamModel.find().select('name managerId members').lean(),
+      ]);
+
+      const teamNameById = new Map<string, string>();
+      const memberTeamNameByUserId = new Map<string, string>();
+      for (const t of (allTeams || []) as any[]) {
+        const tid = t?._id?.toString();
+        if (!tid || !t.name) continue;
+        teamNameById.set(tid, t.name);
+        if (t.managerId) {
+          memberTeamNameByUserId.set(t.managerId.toString(), t.name);
+        }
+        if (Array.isArray(t.members)) {
+          for (const m of t.members) {
+            if (m) memberTeamNameByUserId.set(m.toString(), t.name);
+          }
+        }
+      }
 
       result = (rawPages || []).map((page: any) => {
         if (!page) return null;
         const teamDoc = Array.isArray(page.teamDoc) ? page.teamDoc[0] : null;
         const memberDoc = Array.isArray(page.memberDoc) ? page.memberDoc[0] : null;
-        const teamName = teamDoc?.name || 'Unassigned';
+        const pageTeamIdStr = page.teamId ? page.teamId.toString() : '';
+        const memberTeamIdStr = memberDoc?.teamId ? memberDoc.teamId.toString() : '';
+        const memberIdStr = page.assignedMemberId ? page.assignedMemberId.toString() : '';
+        const teamName =
+          teamDoc?.name ||
+          (pageTeamIdStr && teamNameById.get(pageTeamIdStr)) ||
+          (memberTeamIdStr && teamNameById.get(memberTeamIdStr)) ||
+          (memberIdStr && memberTeamNameByUserId.get(memberIdStr)) ||
+          'Unassigned';
         const assignedTo = memberDoc
           ? `${memberDoc.firstName || ''} ${memberDoc.lastName || ''}`.trim() || 'Unassigned'
           : 'Unassigned';
@@ -1730,31 +1799,7 @@ export class NotionPagesService implements OnModuleInit {
                 $filter: {
                   input: { $ifNull: ['$rows', []] },
                   as: 'r',
-                  cond: {
-                    $or: [
-                      {
-                        $and: [
-                          { $ne: ['$$r.disposition', null] },
-                          { $ne: ['$$r.disposition', ''] },
-                          { $ne: ['$$r.disposition', '-'] },
-                        ],
-                      },
-                      {
-                        $and: [
-                          { $ne: ['$$r.feedback_notes', null] },
-                          { $ne: ['$$r.feedback_notes', ''] },
-                          { $ne: ['$$r.feedback_notes', '-'] },
-                        ],
-                      },
-                      {
-                        $and: [
-                          { $ne: ['$$r.remarks', null] },
-                          { $ne: ['$$r.remarks', ''] },
-                          { $ne: ['$$r.remarks', '-'] },
-                        ],
-                      },
-                    ],
-                  },
+                  cond: this.buildWorkedRowCond('r'),
                 },
               },
             },
@@ -1808,7 +1853,11 @@ export class NotionPagesService implements OnModuleInit {
       };
 
       const memberMap: Record<string, any> = {};
+      const userTeamById: Record<string, string> = {};
       allUsers.forEach((u: any) => {
+        if (u._id && u.teamId) {
+          userTeamById[u._id.toString()] = u.teamId.toString();
+        }
         memberMap[u._id.toString()] = {
           memberId: u._id,
           name: `${u.firstName} ${u.lastName || ''}`.trim(),
@@ -1837,7 +1886,10 @@ export class NotionPagesService implements OnModuleInit {
         grandTotalFilled += filled;
         grandTotalEmpty += empty;
 
-        const tid = sheet.teamId ? sheet.teamId.toString() : 'unassigned';
+        const mid = sheet.assignedMemberId ? sheet.assignedMemberId.toString() : '';
+        const tid = sheet.teamId
+          ? sheet.teamId.toString()
+          : (mid && userTeamById[mid]) || 'unassigned';
         if (!teamMap[tid]) {
           teamMap[tid] = {
             teamId: sheet.teamId,
