@@ -116,6 +116,62 @@ export class DriveAllocationService {
     }
   }
 
+  private parseAmountValue(val: unknown): number {
+    if (typeof val === 'number') {
+      return Number.isFinite(val) ? val : 0;
+    }
+    if (val === null || val === undefined) return 0;
+    const rawStr = String(val).trim();
+    if (!rawStr) return 0;
+
+    // Remove currency symbols, commas, "/-" suffixes and whitespace around digits
+    const cleaned = rawStr
+      .replace(/₹|rs\.?|inr/gi, ' ')
+      .replace(/\/-/g, '')
+      .replace(/,/g, '')
+      .trim();
+
+    const match = cleaned.match(
+      /^(-?\d+(?:\.\d+)?)\s*(cr(?:ore)?s?|l(?:ac|akh)?s?|k|thousand)?/i,
+    );
+    if (!match) {
+      const fallbackNum = Number(cleaned.replace(/[^0-9.-]+/g, ''));
+      return Number.isFinite(fallbackNum) ? fallbackNum : 0;
+    }
+
+    const baseNum = parseFloat(match[1]);
+    if (!Number.isFinite(baseNum)) return 0;
+
+    const unit = (match[2] || '').toLowerCase();
+    if (unit.startsWith('cr')) return Math.round(baseNum * 10000000);
+    if (unit.startsWith('l')) return Math.round(baseNum * 100000);
+    if (unit === 'k' || unit.startsWith('thousand')) {
+      return Math.round(baseNum * 1000);
+    }
+    return baseNum;
+  }
+
+  private getRecordColumnRawValue(rec: CachedRecord, col: string): unknown {
+    if (!rec.rawData || !col) return undefined;
+    if (Object.prototype.hasOwnProperty.call(rec.rawData, col)) {
+      return rec.rawData[col];
+    }
+    const lowerTarget = col.trim().toLowerCase();
+    const matchedKey = Object.keys(rec.rawData).find(
+      (k) => k.trim().toLowerCase() === lowerTarget,
+    );
+    return matchedKey ? rec.rawData[matchedKey] : undefined;
+  }
+
+  private isValidBound(val: unknown): val is number {
+    return (
+      val !== undefined &&
+      val !== null &&
+      String(val).trim() !== '' &&
+      Number.isFinite(Number(val))
+    );
+  }
+
   /**
    * Helper to count total active allocated leads for a file within the 7-day calling window.
    * Leads allocated more than 7 days ago automatically return to the available pool.
@@ -674,7 +730,7 @@ export class DriveAllocationService {
       headers.find((h) => /^(branch|city|district|location|hub)$/i.test(h)) ||
       headers.find((h) => /(branch|city|district|location|hub)/i.test(h));
     const amountCol = headers.find((h) =>
-      /(amount|eligibility|loan|limit|value)/i.test(h),
+      /(amount|eligib|loan|limit|salary|income|value)/i.test(h),
     );
     const stateCol =
       headers.find((h) => /^(state|zone|region)$/i.test(h)) ||
@@ -688,7 +744,7 @@ export class DriveAllocationService {
       const branch = branchCol ? String(row[branchCol] || '').trim() : '';
       const state = stateCol ? String(row[stateCol] || '').trim() : '';
       const eligibilityAmount = amountCol
-        ? Number(String(row[amountCol]).replace(/[^0-9.-]+/g, '')) || 0
+        ? this.parseAmountValue(row[amountCol])
         : 0;
 
       return {
@@ -916,13 +972,17 @@ export class DriveAllocationService {
     }
 
     // 8. Eligibility Amount Range (Itna se Itna Amount)
-    const hasMinAmount = query.minAmount !== undefined && Number(query.minAmount) > 0;
-    const hasMaxAmount = query.maxAmount !== undefined && Number(query.maxAmount) > 0;
+    const hasMinAmount = this.isValidBound(query.minAmount) && Number(query.minAmount) > 0;
+    const hasMaxAmount = this.isValidBound(query.maxAmount) && Number(query.maxAmount) > 0;
     if (hasMinAmount || hasMaxAmount) {
-      let recAmount = rec.eligibilityAmount;
-      if (!recAmount && query.customColumn && rec.rawData?.[query.customColumn]) {
-        recAmount = Number(String(rec.rawData[query.customColumn]).replace(/[^0-9.-]+/g, '')) || 0;
-      }
+      const colRaw = query.customColumn
+        ? this.getRecordColumnRawValue(rec, query.customColumn)
+        : undefined;
+      const hasRawVal =
+        colRaw !== undefined && colRaw !== null && String(colRaw).trim() !== '';
+      const recAmount = hasRawVal
+        ? this.parseAmountValue(colRaw)
+        : rec.eligibilityAmount || 0;
       if (hasMinAmount && recAmount < Number(query.minAmount)) return false;
       if (hasMaxAmount && recAmount > Number(query.maxAmount)) return false;
     }
@@ -962,7 +1022,7 @@ export class DriveAllocationService {
         if (!flt || !flt.column) continue;
         const col = flt.column.trim();
         if (!col) continue;
-        const isAmountCol = /(amount|eligib|loan|limit|salary|income)/i.test(col);
+        const isAmountCol = /(amount|eligib|loan|limit|salary|income|value)/i.test(col);
 
         let group = colGroups.get(col);
         if (!group) {
@@ -971,8 +1031,12 @@ export class DriveAllocationService {
         }
 
         if (isAmountCol) {
-          if (flt.minAmount !== undefined) group.minAmount = flt.minAmount;
-          if (flt.maxAmount !== undefined) group.maxAmount = flt.maxAmount;
+          if (this.isValidBound(flt.minAmount)) {
+            group.minAmount = Number(flt.minAmount);
+          }
+          if (this.isValidBound(flt.maxAmount)) {
+            group.maxAmount = Number(flt.maxAmount);
+          }
         }
 
         // Support both flt.values (array of strings) and flt.value (comma-separated string)
@@ -993,20 +1057,23 @@ export class DriveAllocationService {
 
       // Check each column group
       for (const [col, group] of colGroups.entries()) {
-        // Numeric range check for amount columns
+        // Numeric range check for amount columns (always read selected column rawData first)
         if (
           group.isAmountCol &&
           (group.minAmount !== undefined || group.maxAmount !== undefined)
         ) {
-          let recAmount = rec.eligibilityAmount;
-          if (!recAmount && rec.rawData?.[col]) {
-            recAmount =
-              Number(String(rec.rawData[col]).replace(/[^0-9.-]+/g, '')) || 0;
-          }
-          if (group.minAmount !== undefined && recAmount < Number(group.minAmount)) {
+          const colRaw = this.getRecordColumnRawValue(rec, col);
+          const hasRawVal =
+            colRaw !== undefined &&
+            colRaw !== null &&
+            String(colRaw).trim() !== '';
+          const recAmount = hasRawVal
+            ? this.parseAmountValue(colRaw)
+            : rec.eligibilityAmount || 0;
+          if (group.minAmount !== undefined && recAmount < group.minAmount) {
             return false;
           }
-          if (group.maxAmount !== undefined && recAmount > Number(group.maxAmount)) {
+          if (group.maxAmount !== undefined && recAmount > group.maxAmount) {
             return false;
           }
         }
@@ -2386,6 +2453,7 @@ export class DriveAllocationService {
           },
         },
       );
+      this.filesListCache = null;
 
       const totalAllocated = allocationResults.reduce(
         (sum, a) => sum + a.allocatedCount,
@@ -2645,6 +2713,7 @@ export class DriveAllocationService {
         },
       );
     }
+    this.filesListCache = null;
 
     return {
       message: `Successfully returned ${returnedCount} records back to source file(s) and freed database storage`,
