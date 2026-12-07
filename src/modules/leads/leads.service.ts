@@ -37,8 +37,198 @@ export class LeadsService {
 
   private leadsStatsCache: { timestamp: number; data: any } | null = null;
   private readonly LEADS_STATS_TTL = 45 * 1000; // 45 seconds cache
+  private filterOptionsCache: { timestamp: number; data: any } | null = null;
+  private readonly FILTER_OPTIONS_TTL = 60 * 1000; // 60 seconds cache
+
+  private escapeRegex(val: string): string {
+    return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  private parseDateBoundary(raw: unknown, endOfDay: boolean): Date | null {
+    if (raw === null || raw === undefined) return null;
+    const str = String(raw).trim();
+    if (!str) return null;
+
+    // Normalize YYYY-MM-DD (from <input type="date">) to explicit IST (+05:30) day bounds
+    const isoDateMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (isoDateMatch) {
+      const [, yyyy, mm, dd] = isoDateMatch;
+      const suffix = endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30';
+      const parsed = new Date(`${yyyy}-${mm}-${dd}${suffix}`);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+
+    // Also support DD-MM-YYYY if sent directly
+    const dmyMatch = str.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    if (dmyMatch) {
+      const [, dd, mm, yyyy] = dmyMatch;
+      const suffix = endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30';
+      const parsed = new Date(`${yyyy}-${mm}-${dd}${suffix}`);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+
+    const parsed = new Date(str);
+    if (Number.isNaN(parsed.getTime())) return null;
+    if (endOfDay && !/[T ]\d{2}:\d{2}/.test(str)) {
+      parsed.setUTCHours(23, 59, 59, 999);
+    }
+    return parsed;
+  }
+
+  private cleanDistinctValues(values: unknown[], excludeInvalid = true): string[] {
+    const seen = new Map<string, string>();
+    for (const v of values) {
+      if (v === null || v === undefined) continue;
+      const str = String(v).trim();
+      if (!str) continue;
+      const lower = str.toLowerCase();
+      if (excludeInvalid && (lower === 'n/a' || lower === 'na' || lower === 'null' || lower === 'undefined' || str === '-')) {
+        continue;
+      }
+      if (!seen.has(lower)) {
+        seen.set(lower, str);
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' }),
+    );
+  }
+
+  async getFilterOptions(): Promise<{
+    statuses: string[];
+    omsTicketStatuses: string[];
+    leadSources: string[];
+    omsLeadTypes: string[];
+    omsProviders: string[];
+    loanTypes: string[];
+    cities: string[];
+    appliedByNames: string[];
+    assignedUsers: Array<{ _id: string; name: string }>;
+    hasAmountRange: boolean;
+    dateRange: { minDate: string | null; maxDate: string | null };
+  }> {
+    const now = Date.now();
+    if (
+      this.filterOptionsCache &&
+      now - this.filterOptionsCache.timestamp < this.FILTER_OPTIONS_TTL
+    ) {
+      return this.filterOptionsCache.data;
+    }
+
+    const baseMatch = { isDeleted: false };
+    const [
+      statusesRaw,
+      omsTicketStatusesRaw,
+      leadSourcesRaw,
+      omsLeadTypesRaw,
+      omsProvidersRaw,
+      loanTypesRaw,
+      citiesRaw,
+      appliedByRaw,
+      assignedUsersAgg,
+      amountCount,
+      dateBoundsAgg,
+    ] = await Promise.all([
+      this.leadModel.distinct('status', baseMatch),
+      this.leadModel.distinct('omsTicketStatus', baseMatch),
+      this.leadModel.distinct('leadSource', baseMatch),
+      this.leadModel.distinct('omsLeadType', baseMatch),
+      this.leadModel.distinct('omsProvider', baseMatch),
+      this.leadModel.distinct('loanType', baseMatch),
+      this.leadModel.distinct('city', baseMatch),
+      this.leadModel.distinct('omsAppliedByName', baseMatch),
+      this.leadModel.aggregate([
+        { $match: { isDeleted: false, assignedTo: { $ne: null } } },
+        { $group: { _id: '$assignedTo' } },
+        {
+          $lookup: {
+            from: 'users',
+            let: { uid: '$_id' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $or: [
+                      { $eq: ['$_id', '$$uid'] },
+                      { $eq: [{ $toString: '$_id' }, { $toString: '$$uid' }] },
+                    ],
+                  },
+                },
+              },
+              { $project: { firstName: 1, lastName: 1 } },
+            ],
+            as: 'userDoc',
+          },
+        },
+        { $unwind: '$userDoc' },
+        {
+          $project: {
+            _id: { $toString: '$userDoc._id' },
+            firstName: '$userDoc.firstName',
+            lastName: '$userDoc.lastName',
+          },
+        },
+      ]),
+      this.leadModel.countDocuments({ isDeleted: false, loanAmount: { $gt: 0 } }),
+      this.leadModel.aggregate([
+        { $match: { isDeleted: false, createdAt: { $ne: null } } },
+        {
+          $group: {
+            _id: null,
+            minDate: { $min: '$createdAt' },
+            maxDate: { $max: '$createdAt' },
+          },
+        },
+      ]),
+    ]);
+
+    const assignedUsers = (assignedUsersAgg || [])
+      .map((u: any) => ({
+        _id: String(u._id || ''),
+        name: `${u.firstName || ''} ${u.lastName || ''}`.trim(),
+      }))
+      .filter((u: { _id: string; name: string }) => u._id && u.name)
+      .sort((a: { name: string }, b: { name: string }) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+      );
+
+    const dateBounds = dateBoundsAgg?.[0] || {};
+    const formatYmdIst = (val: unknown): string | null => {
+      if (!val) return null;
+      const d = new Date(val as any);
+      if (Number.isNaN(d.getTime())) return null;
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(d);
+    };
+
+    const data = {
+      statuses: this.cleanDistinctValues(statusesRaw),
+      omsTicketStatuses: this.cleanDistinctValues(omsTicketStatusesRaw),
+      leadSources: this.cleanDistinctValues(leadSourcesRaw),
+      omsLeadTypes: this.cleanDistinctValues(omsLeadTypesRaw),
+      omsProviders: this.cleanDistinctValues(omsProvidersRaw),
+      loanTypes: this.cleanDistinctValues(loanTypesRaw),
+      cities: this.cleanDistinctValues(citiesRaw),
+      appliedByNames: this.cleanDistinctValues(appliedByRaw),
+      assignedUsers,
+      hasAmountRange: amountCount > 0,
+      dateRange: {
+        minDate: formatYmdIst(dateBounds.minDate),
+        maxDate: formatYmdIst(dateBounds.maxDate),
+      },
+    };
+
+    this.filterOptionsCache = { timestamp: now, data };
+    return data;
+  }
 
   async create(createLeadDto: CreateLeadDto, userId?: any): Promise<Lead> {
+    this.filterOptionsCache = null;
+    this.leadsStatsCache = null;
     const leadId = 'L' + Date.now().toString();
     const createdLead = new this.leadModel({
       ...createLeadDto,
@@ -73,23 +263,25 @@ export class LeadsService {
     return savedLead;
   }
 
-  async findAll(query: any): Promise<any> {
+  private buildLeadFilter(query: any = {}, excludeCardStatus = false): any {
     const {
-      page = 1,
-      limit = 10,
       isAssigned,
       assignedTo,
       search,
       status,
+      omsTicketStatus,
       isDoctor,
       leadSource,
-      priority,
+      omsLeadType,
+      omsProvider,
       city,
       loanType,
+      omsAppliedByName,
+      minAmount,
+      maxAmount,
       fromDate,
       toDate,
-    } = query;
-    const skip = (page - 1) * limit;
+    } = query || {};
 
     const finalFilter: any = { isDeleted: false };
     const andConditions: any[] = [];
@@ -99,16 +291,18 @@ export class LeadsService {
     } else if (isAssigned === 'false' || assignedTo === 'unassigned') {
       andConditions.push({ $and: [{ assignedTo: { $exists: false } }, { omsUserId: null }, { $or: [{ omsAppliedByName: { $exists: false } }, { omsAppliedByName: '' }] }] });
     } else if (assignedTo && assignedTo !== 'all') {
-      const isOid = Types.ObjectId.isValid(assignedTo);
-      if (isOid) {
+      const assignedStr = String(assignedTo).trim();
+      if (Types.ObjectId.isValid(assignedStr)) {
         andConditions.push({
           $or: [
-            { assignedTo },
-            { assignedTo: new Types.ObjectId(assignedTo) },
+            { assignedTo: assignedStr },
+            { assignedTo: new Types.ObjectId(assignedStr) },
           ],
         });
       } else {
-        andConditions.push({ assignedTo });
+        andConditions.push({
+          omsAppliedByName: { $regex: this.escapeRegex(assignedStr), $options: 'i' },
+        });
       }
     }
 
@@ -117,95 +311,179 @@ export class LeadsService {
         $or: [
           { fullName: { $regex: '^dr\\.?\\s', $options: 'i' } },
           { loanType: { $regex: 'doctor', $options: 'i' } },
-          { omsLeadType: { $regex: 'doctor', $options: 'i' } }
-        ]
+          { omsLeadType: { $regex: 'doctor', $options: 'i' } },
+        ],
       });
     }
 
-    if (search) {
-      andConditions.push({
-        $or: [
-          { fullName: new RegExp(search, 'i') },
-          { email: new RegExp(search, 'i') },
-          { phone: new RegExp(search, 'i') },
-          { loanType: new RegExp(search, 'i') },
-          { omsLeadType: new RegExp(search, 'i') }
-        ]
-      });
+    if (search && String(search).trim()) {
+      const trimmedSearch = String(search).trim();
+      const escapedSearch = this.escapeRegex(trimmedSearch);
+      const searchRegex = new RegExp(escapedSearch, 'i');
+      const searchOr: any[] = [
+        { fullName: searchRegex },
+        { email: searchRegex },
+        { phone: searchRegex },
+        { city: searchRegex },
+        { loanType: searchRegex },
+        { omsLeadType: searchRegex },
+        { omsProvider: searchRegex },
+        { omsAppliedByName: searchRegex },
+        { leadSource: searchRegex },
+        { leadId: searchRegex },
+      ];
+      if (/^\d+$/.test(trimmedSearch)) {
+        searchOr.push({ omsTicketId: Number(trimmedSearch) });
+      }
+      andConditions.push({ $or: searchOr });
     }
 
-    if (status && status.toUpperCase() !== 'ALL') {
-      const upper = status.toUpperCase();
-      if (['APPROVED', 'REJECTED', 'DISBURSED'].includes(upper)) {
-        andConditions.push({ omsTicketStatus: { $regex: status, $options: 'i' } });
-      } else if (upper === 'FOLLOW_UP') {
-        andConditions.push({ status: { $nin: [LeadStatus.CONVERTED, LeadStatus.LOST] } });
-      } else if (upper === 'NOTION') {
-        andConditions.push({
-          $or: [
-            { leadSource: { $regex: 'notion', $options: 'i' } },
-            { omsLeadType: { $regex: 'notion', $options: 'i' } }
-          ]
-        });
-      } else if (upper === 'DIALER' || upper === 'DIALLER') {
-        andConditions.push({
-          $or: [
-            { leadSource: { $regex: 'diall?er', $options: 'i' } },
-            { omsLeadType: { $regex: 'diall?er', $options: 'i' } }
-          ]
-        });
-      } else {
-        andConditions.push({ status });
+    const cardShortcutStatuses = [
+      'APPROVED',
+      'REJECTED',
+      'DISBURSED',
+      'FOLLOW_UP',
+      'NOTION',
+      'DIALER',
+      'DIALLER',
+    ];
+
+    if (status && String(status).trim() && String(status).toUpperCase() !== 'ALL') {
+      const statusStr = String(status).trim();
+      const upper = statusStr.toUpperCase();
+      if (!(excludeCardStatus && cardShortcutStatuses.includes(upper))) {
+        if (['APPROVED', 'REJECTED', 'DISBURSED'].includes(upper)) {
+          andConditions.push({ omsTicketStatus: { $regex: this.escapeRegex(statusStr), $options: 'i' } });
+        } else if (upper === 'FOLLOW_UP') {
+          andConditions.push({ status: { $nin: [LeadStatus.CONVERTED, LeadStatus.LOST] } });
+        } else if (upper === 'NOTION') {
+          andConditions.push({
+            $or: [
+              { leadSource: { $regex: 'notion', $options: 'i' } },
+              { omsLeadType: { $regex: 'notion', $options: 'i' } },
+            ],
+          });
+        } else if (upper === 'DIALER' || upper === 'DIALLER') {
+          andConditions.push({
+            $or: [
+              { leadSource: { $regex: 'diall?er', $options: 'i' } },
+              { omsLeadType: { $regex: 'diall?er', $options: 'i' } },
+            ],
+          });
+        } else {
+          andConditions.push({
+            status: { $regex: `^\\s*${this.escapeRegex(statusStr)}\\s*$`, $options: 'i' },
+          });
+        }
       }
     }
 
-    if (leadSource && leadSource.toUpperCase() !== 'ALL') {
+    if (omsTicketStatus && String(omsTicketStatus).trim() && String(omsTicketStatus).toUpperCase() !== 'ALL') {
+      const tsStr = String(omsTicketStatus).trim();
+      if (tsStr.toUpperCase() === 'PENDING') {
+        andConditions.push({
+          $or: [
+            { omsTicketStatus: { $in: ['', null] } },
+            { omsTicketStatus: { $regex: '^\\s*pending\\s*$', $options: 'i' } },
+          ],
+        });
+      } else {
+        andConditions.push({
+          omsTicketStatus: { $regex: `^\\s*${this.escapeRegex(tsStr)}\\s*$`, $options: 'i' },
+        });
+      }
+    }
+
+    if (leadSource && String(leadSource).trim() && String(leadSource).toUpperCase() !== 'ALL') {
       andConditions.push({
-        $or: [
-          { leadSource: { $regex: leadSource, $options: 'i' } },
-          { omsLeadType: { $regex: leadSource, $options: 'i' } }
-        ]
+        leadSource: { $regex: `^\\s*${this.escapeRegex(String(leadSource).trim())}\\s*$`, $options: 'i' },
       });
     }
 
-    if (priority && priority.toUpperCase() !== 'ALL') {
-      andConditions.push({ priority });
-    }
-
-    if (city) {
-      andConditions.push({ city: { $regex: city, $options: 'i' } });
-    }
-
-    if (loanType) {
-      andConditions.push({ loanType: { $regex: loanType, $options: 'i' } });
-    }
-
-    if (query.omsAppliedByName) {
+    if (omsLeadType && String(omsLeadType).trim() && String(omsLeadType).toUpperCase() !== 'ALL') {
       andConditions.push({
-        $or: [
-          { omsAppliedByName: { $regex: query.omsAppliedByName, $options: 'i' } },
-          { leadSource: { $regex: query.omsAppliedByName, $options: 'i' } }
-        ]
+        omsLeadType: { $regex: `^\\s*${this.escapeRegex(String(omsLeadType).trim())}\\s*$`, $options: 'i' },
       });
+    }
+
+    if (omsProvider && String(omsProvider).trim() && String(omsProvider).toUpperCase() !== 'ALL') {
+      andConditions.push({
+        omsProvider: { $regex: `^\\s*${this.escapeRegex(String(omsProvider).trim())}\\s*$`, $options: 'i' },
+      });
+    }
+
+    if (city && String(city).trim()) {
+      andConditions.push({
+        city: { $regex: this.escapeRegex(String(city).trim()), $options: 'i' },
+      });
+    }
+
+    if (loanType && String(loanType).trim()) {
+      andConditions.push({
+        loanType: { $regex: this.escapeRegex(String(loanType).trim()), $options: 'i' },
+      });
+    }
+
+    if (omsAppliedByName && String(omsAppliedByName).trim()) {
+      andConditions.push({
+        omsAppliedByName: {
+          $regex: `^\\s*${this.escapeRegex(String(omsAppliedByName).trim())}\\s*$`,
+          $options: 'i',
+        },
+      });
+    }
+
+    const hasMinAmount =
+      minAmount !== undefined && minAmount !== '' && Number.isFinite(Number(minAmount));
+    const hasMaxAmount =
+      maxAmount !== undefined && maxAmount !== '' && Number.isFinite(Number(maxAmount));
+
+    if (hasMinAmount || hasMaxAmount) {
+      const amountFilter: any = {};
+      let minVal = hasMinAmount ? Number(minAmount) : null;
+      let maxVal = hasMaxAmount ? Number(maxAmount) : null;
+      if (minVal !== null && maxVal !== null && minVal > maxVal) {
+        [minVal, maxVal] = [maxVal, minVal];
+      }
+      if (minVal !== null) amountFilter.$gte = minVal;
+      if (maxVal !== null) amountFilter.$lte = maxVal;
+      andConditions.push({ loanAmount: amountFilter });
     }
 
     if (fromDate || toDate) {
-      const dateFilter: any = {};
-      if (fromDate) dateFilter.$gte = new Date(fromDate);
-      if (toDate) {
-        const to = new Date(toDate);
-        to.setHours(23, 59, 59, 999);
-        dateFilter.$lte = to;
+      let fromBound = this.parseDateBoundary(fromDate, false);
+      let toBound = this.parseDateBoundary(toDate, true);
+
+      if (fromBound && toBound && fromBound > toBound) {
+        const swappedFrom = this.parseDateBoundary(toDate, false);
+        const swappedTo = this.parseDateBoundary(fromDate, true);
+        fromBound = swappedFrom || toBound;
+        toBound = swappedTo || fromBound;
       }
-      andConditions.push({ createdAt: dateFilter });
+
+      const dateFilter: any = {};
+      if (fromBound) dateFilter.$gte = fromBound;
+      if (toBound) dateFilter.$lte = toBound;
+
+      if (Object.keys(dateFilter).length > 0) {
+        andConditions.push({ createdAt: dateFilter });
+      }
     }
 
     if (andConditions.length > 0) {
       finalFilter.$and = andConditions;
     }
 
-    const parsedLimit = Number(limit) || 10;
-    const parsedSkip = Number(skip) || 0;
+    return finalFilter;
+  }
+
+  async findAll(query: any): Promise<any> {
+    const { page = 1, limit = 10 } = query;
+    const parsedPage = Math.max(1, Number(page) || 1);
+    const parsedLimit = Math.max(1, Number(limit) || 10);
+    const parsedSkip = (parsedPage - 1) * parsedLimit;
+
+    const finalFilter = this.buildLeadFilter(query, false);
 
     const [data, total] = await Promise.all([
       this.leadModel.aggregate([
@@ -264,9 +542,9 @@ export class LeadsService {
       data,
       pagination: {
         total,
-        page: Number(page),
-        limit: Number(limit),
-        totalPages: Math.ceil(total / limit),
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.ceil(total / parsedLimit),
       },
     };
   }
@@ -355,11 +633,25 @@ export class LeadsService {
     return savedCustomer;
   }
 
-  async getDashboardStats(): Promise<any> {
+  async getDashboardStats(query?: any): Promise<any> {
+    const baseFilter = this.buildLeadFilter(query, true);
+    const isUnfiltered =
+      !baseFilter.$and || baseFilter.$and.length === 0;
+
     const now = Date.now();
-    if (this.leadsStatsCache && now - this.leadsStatsCache.timestamp < this.LEADS_STATS_TTL) {
+    if (
+      isUnfiltered &&
+      this.leadsStatsCache &&
+      now - this.leadsStatsCache.timestamp < this.LEADS_STATS_TTL
+    ) {
       return this.leadsStatsCache.data;
     }
+
+    const withBase = (extra?: any) =>
+      extra ? { $and: [baseFilter, extra] } : baseFilter;
+
+    const twoWeeksAgo = new Date();
+    twoWeeksAgo.setDate(twoWeeksAgo.getDate() - 14);
 
     const [
       totalLeads,
@@ -370,51 +662,66 @@ export class LeadsService {
       activeLeads,
       newLeads,
       dialerCount,
-      notionCount
+      notionCount,
+      sourceStats,
+      inactiveLeads,
+      doctorLeadsList,
     ] = await Promise.all([
-      this.leadModel.countDocuments({ isDeleted: false }),
-      this.leadModel.countDocuments({ isDeleted: false, status: LeadStatus.CONVERTED }),
-      this.leadModel.countDocuments({ isDeleted: false, omsTicketStatus: { $regex: 'approved', $options: 'i' } }),
-      this.leadModel.countDocuments({ isDeleted: false, omsTicketStatus: { $regex: 'rejected', $options: 'i' } }),
-      this.leadModel.countDocuments({ isDeleted: false, omsTicketStatus: { $regex: 'disbursed', $options: 'i' } }),
-      this.leadModel.countDocuments({
-        isDeleted: false,
-        status: { $nin: [LeadStatus.CONVERTED, LeadStatus.LOST] }
-      }),
-      this.leadModel.countDocuments({ isDeleted: false, status: LeadStatus.NEW }),
-      this.leadModel.countDocuments({
-        isDeleted: false,
-        $or: [
-          { leadSource: { $regex: 'diall?er', $options: 'i' } },
-          { omsLeadType: { $regex: 'diall?er', $options: 'i' } }
-        ]
-      }),
-      this.leadModel.countDocuments({
-        isDeleted: false,
-        $or: [
-          { leadSource: { $regex: 'notion', $options: 'i' } },
-          { omsLeadType: { $regex: 'notion', $options: 'i' } }
-        ]
-      })
+      this.leadModel.countDocuments(baseFilter),
+      this.leadModel.countDocuments(withBase({ status: LeadStatus.CONVERTED })),
+      this.leadModel.countDocuments(
+        withBase({ omsTicketStatus: { $regex: 'approved', $options: 'i' } }),
+      ),
+      this.leadModel.countDocuments(
+        withBase({ omsTicketStatus: { $regex: 'rejected', $options: 'i' } }),
+      ),
+      this.leadModel.countDocuments(
+        withBase({ omsTicketStatus: { $regex: 'disbursed', $options: 'i' } }),
+      ),
+      this.leadModel.countDocuments(
+        withBase({ status: { $nin: [LeadStatus.CONVERTED, LeadStatus.LOST] } }),
+      ),
+      this.leadModel.countDocuments(withBase({ status: LeadStatus.NEW })),
+      this.leadModel.countDocuments(
+        withBase({
+          $or: [
+            { leadSource: { $regex: 'diall?er', $options: 'i' } },
+            { omsLeadType: { $regex: 'diall?er', $options: 'i' } },
+          ],
+        }),
+      ),
+      this.leadModel.countDocuments(
+        withBase({
+          $or: [
+            { leadSource: { $regex: 'notion', $options: 'i' } },
+            { omsLeadType: { $regex: 'notion', $options: 'i' } },
+          ],
+        }),
+      ),
+      this.leadModel.aggregate([
+        { $match: baseFilter },
+        { $group: { _id: '$leadSource', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: 100 },
+      ]),
+      this.leadModel.countDocuments(
+        withBase({
+          status: { $nin: [LeadStatus.CONVERTED, LeadStatus.LOST] },
+          updatedAt: { $lt: twoWeeksAgo },
+        }),
+      ),
+      this.leadModel
+        .find(
+          withBase({
+            $or: [
+              { loanType: { $regex: 'doctor', $options: 'i' } },
+              { omsLeadType: { $regex: 'doctor', $options: 'i' } },
+            ],
+          }),
+        )
+        .select('omsTicketStatus')
+        .lean(),
     ]);
-
-    // Source distribution
-    const sourceStats = await this.leadModel.aggregate([
-      { $match: { isDeleted: false } },
-      { $group: { _id: '$leadSource', count: { $sum: 1 } } },
-      { $sort: { count: -1 } },
-      { $limit: 100 }
-    ]);
-
-    // Active aging > 14 days
-    const twoWeeksAgo = new Date();
-    twoWeeksAgo.setDate(twoWeeksAgo.getDate() - 14);
-
-    const inactiveLeads = await this.leadModel.countDocuments({
-      isDeleted: false,
-      status: { $nin: [LeadStatus.CONVERTED, LeadStatus.LOST] },
-      updatedAt: { $lt: twoWeeksAgo }
-    });
 
     const insights: Insight[] = [];
 
@@ -474,14 +781,6 @@ export class LeadsService {
       }
     }
 
-    const doctorLeadsList = await this.leadModel.find({
-      isDeleted: false,
-      $or: [
-        { loanType: { $regex: 'doctor', $options: 'i' } },
-        { omsLeadType: { $regex: 'doctor', $options: 'i' } }
-      ]
-    }).select('omsTicketStatus').lean();
-
     let doctorApproved = 0;
     let doctorRejected = 0;
     let doctorDisbursed = 0;
@@ -522,7 +821,9 @@ export class LeadsService {
       },
     };
 
-    this.leadsStatsCache = { timestamp: now, data: responseData };
+    if (isUnfiltered) {
+      this.leadsStatsCache = { timestamp: now, data: responseData };
+    }
     return responseData;
   }
 
@@ -533,6 +834,8 @@ export class LeadsService {
   }
 
   async update(id: string, updateData: any, userId?: any): Promise<Lead> {
+    this.filterOptionsCache = null;
+    this.leadsStatsCache = null;
     const lead = await this.leadModel.findOneAndUpdate(
       { _id: id, isDeleted: false },
       { $set: updateData },
@@ -576,6 +879,8 @@ export class LeadsService {
   }
 
   async remove(id: string, userId?: any): Promise<{ success: boolean }> {
+    this.filterOptionsCache = null;
+    this.leadsStatsCache = null;
     const lead = await this.leadModel.findOneAndUpdate(
       { _id: id, isDeleted: false },
       { $set: { isDeleted: true } },
@@ -704,6 +1009,8 @@ export class LeadsService {
       return { success: false, message: 'Sync already in progress' };
     }
     this.isSyncing = true;
+    this.filterOptionsCache = null;
+    this.leadsStatsCache = null;
 
     const OMS_BASE_URL = process.env.OMS_BASE_URL || 'https://admin.f2fintech.in';
     const OMS_COMPANY_ID = process.env.OMS_COMPANY_ID || '101';

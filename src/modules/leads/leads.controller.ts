@@ -25,6 +25,11 @@ export class LeadsController {
     return this.leadsService.findAll(query);
   }
 
+  @Get('filter-options')
+  getFilterOptions() {
+    return this.leadsService.getFilterOptions();
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.leadsService.findOne(id);
@@ -53,8 +58,8 @@ export class LeadsController {
     return this.leadsService.convertToCustomer(id);
   }
   @Get('dashboard/stats')
-  getDashboardStats() {
-    return this.leadsService.getDashboardStats();
+  getDashboardStats(@Query() query?: any) {
+    return this.leadsService.getDashboardStats(query);
   }
 
   @Post('sync-oms')
