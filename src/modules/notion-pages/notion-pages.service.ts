@@ -29,6 +29,7 @@ export class NotionPagesService implements OnModuleInit {
   ) { }
 
   private remarksCacheMap = new Map<string, { data: any[]; timestamp: number }>();
+  private remarksInFlightMap = new Map<string, Promise<any[]>>();
   private readonly REMARKS_CACHE_TTL = 300 * 1000; // 5 minutes in-memory cache with auto-invalidation
 
   private treeCacheMap = new Map<string, { data: any; timestamp: number }>();
@@ -1422,7 +1423,9 @@ export class NotionPagesService implements OnModuleInit {
       rows: [], // clone format, not data
     });
 
-    return clone.save();
+    const savedClone = await clone.save();
+    this.invalidateCache();
+    return savedClone;
   }
 
   async updateRowField(
@@ -1551,183 +1554,14 @@ export class NotionPagesService implements OnModuleInit {
     if (cached && now - cached.timestamp < this.REMARKS_CACHE_TTL) {
       result = cached.data;
     } else {
-      // ---- HIGH PERFORMANCE DB-SIDE AGGREGATION ----
-      // Computes totalRows & remarksFilled on MongoDB engine; slices preview rows
-      // Avoids loading full heavy raw rows across all sheets into Node.js RAM (fixes 30s timeout on live)
-      const REMARK_KEYWORDS = ['remark', 'feedback', 'comment', 'note'];
-
-      const limitCount = options?.limit || 50;
-
-      const [rawPages, allTeams] = await Promise.all([
-        this.pageModel.aggregate([
-          { $match: pageFilter },
-          { $sort: { updatedAt: -1 } },
-          { $limit: limitCount },
-          {
-            $project: {
-              title: 1,
-              columns: 1,
-              createdAt: 1,
-              updatedAt: 1,
-              teamId: 1,
-              assignedMemberId: 1,
-              totalRows: { $size: { $ifNull: ['$rows', []] } },
-              workedRows: {
-                $filter: {
-                  input: { $ifNull: ['$rows', []] },
-                  as: 'row',
-                  cond: this.buildWorkedRowCond('row'),
-                },
-              },
-              previewRows: {
-                $slice: [{ $ifNull: ['$rows', []] }, 50],
-              },
-            },
-          },
-          {
-            $project: {
-              title: 1,
-              columns: 1,
-              createdAt: 1,
-              updatedAt: 1,
-              teamId: 1,
-              assignedMemberId: 1,
-              totalRows: 1,
-              remarksFilled: { $size: '$workedRows' },
-              workedSlice: { $slice: ['$workedRows', 100] },
-              previewRows: 1,
-            },
-          },
-          {
-            $lookup: {
-              from: 'teams',
-              localField: 'teamId',
-              foreignField: '_id',
-              pipeline: [{ $project: { name: 1 } }],
-              as: 'teamDoc',
-            },
-          },
-          {
-            $lookup: {
-              from: 'users',
-              localField: 'assignedMemberId',
-              foreignField: '_id',
-              pipeline: [{ $project: { firstName: 1, lastName: 1, teamId: 1 } }],
-              as: 'memberDoc',
-            },
-          },
-        ], { allowDiskUse: true }),
-        this.teamModel.find().select('name managerId members').lean(),
-      ]);
-
-      const teamNameById = new Map<string, string>();
-      const memberTeamNameByUserId = new Map<string, string>();
-      for (const t of (allTeams || []) as any[]) {
-        const tid = t?._id?.toString();
-        if (!tid || !t.name) continue;
-        teamNameById.set(tid, t.name);
-        if (t.managerId) {
-          memberTeamNameByUserId.set(t.managerId.toString(), t.name);
-        }
-        if (Array.isArray(t.members)) {
-          for (const m of t.members) {
-            if (m) memberTeamNameByUserId.set(m.toString(), t.name);
-          }
-        }
-      }
-
-      result = (rawPages || []).map((page: any) => {
-        if (!page) return null;
-        const teamDoc = Array.isArray(page.teamDoc) ? page.teamDoc[0] : null;
-        const memberDoc = Array.isArray(page.memberDoc) ? page.memberDoc[0] : null;
-        const pageTeamIdStr = page.teamId ? page.teamId.toString() : '';
-        const memberTeamIdStr = memberDoc?.teamId ? memberDoc.teamId.toString() : '';
-        const memberIdStr = page.assignedMemberId ? page.assignedMemberId.toString() : '';
-        const teamName =
-          teamDoc?.name ||
-          (pageTeamIdStr && teamNameById.get(pageTeamIdStr)) ||
-          (memberTeamIdStr && teamNameById.get(memberTeamIdStr)) ||
-          (memberIdStr && memberTeamNameByUserId.get(memberIdStr)) ||
-          'Unassigned';
-        const assignedTo = memberDoc
-          ? `${memberDoc.firstName || ''} ${memberDoc.lastName || ''}`.trim() || 'Unassigned'
-          : 'Unassigned';
-
-        // Build column key → name map
-        const colMap: Record<string, string> = {};
-        if (Array.isArray(page.columns)) {
-          page.columns.forEach((col: any) => {
-            if (col && col.key) colMap[col.key] = col.name || col.key;
-          });
-        }
-
-        // Identify remark column keys from column definitions (excluding disposition)
-        const remarkKeys = Object.entries(colMap)
-          .filter(([, name]) => {
-            const n = String(name || '').toLowerCase();
-            return REMARK_KEYWORDS.some((kw) => n.includes(kw)) && !n.includes('disposition');
-          })
-          .map(([key]) => key);
-
-        // Also add raw keys that look like remarks
-        Object.keys(colMap).forEach((k) => {
-          const kl = k.toLowerCase();
-          if (REMARK_KEYWORDS.some((kw) => kl.includes(kw)) && !kl.includes('disposition') && !remarkKeys.includes(k)) {
-            remarkKeys.push(k);
-          }
+      let inFlight = this.remarksInFlightMap.get(cacheKey);
+      if (!inFlight) {
+        inFlight = this.loadRemarksData(pageFilter, cacheKey).finally(() => {
+          this.remarksInFlightMap.delete(cacheKey);
         });
-        if (!remarkKeys.includes('feedback_notes')) remarkKeys.push('feedback_notes');
-
-        // Combine worked rows and preview rows up to 100 max with deduplication
-        const combined = [...(page.workedSlice || []), ...(page.previewRows || [])];
-        const seen = new Set<string>();
-        const mappedRows: any[] = [];
-
-        for (const row of combined) {
-          if (!row || typeof row !== 'object') continue;
-          const rowKey = row.id ? String(row.id) : JSON.stringify(row);
-          if (seen.has(rowKey)) continue;
-          seen.add(rowKey);
-
-          const readable: Record<string, any> = { _rowId: String(row.id || '') };
-          Object.entries(row).forEach(([key, value]) => {
-            if (key === 'id') return;
-            if (key === 'disposition') { readable.disposition = value; return; }
-            if (key === 'feedback_notes') {
-              readable.feedback_notes = value;
-              readable['Remarks'] = value;
-              return;
-            }
-            readable[colMap[key] || key] = value;
-          });
-          if (readable.disposition === undefined) readable.disposition = '';
-          if (readable.feedback_notes === undefined) readable.feedback_notes = '';
-          if (readable['Remarks'] === undefined) readable['Remarks'] = readable.feedback_notes || '';
-          mappedRows.push(readable);
-          if (mappedRows.length >= 100) break;
-        }
-
-        const totalRows = page.totalRows || 0;
-        const remarksFilled = page.remarksFilled || 0;
-        const remarksEmpty = Math.max(0, totalRows - remarksFilled);
-
-        return {
-          _id: page._id ? page._id.toString() : String(page._id),
-          title: page.title || 'Untitled Sheet',
-          teamName,
-          assignedTo,
-          createdAt: page.createdAt,
-          columns: Array.isArray(page.columns) ? page.columns : [],
-          columnNames: Object.values(colMap),
-          remarkColumnNames: ['Remarks', 'feedback_notes', ...remarkKeys.map((k) => colMap[k] || k)],
-          totalRows,
-          remarksFilled,
-          remarksEmpty,
-          rows: mappedRows,
-        };
-      }).filter(Boolean) as any[];
-
-      this.remarksCacheMap.set(cacheKey, { data: result, timestamp: Date.now() });
+        this.remarksInFlightMap.set(cacheKey, inFlight);
+      }
+      result = await inFlight;
     }
 
     // If options with page or limit are provided, return structured pagination
@@ -1764,6 +1598,193 @@ export class NotionPagesService implements OnModuleInit {
       };
     }
 
+    return result;
+  }
+
+  private async loadRemarksData(pageFilter: any, cacheKey: string): Promise<any[]> {
+    const REMARK_KEYWORDS = ['remark', 'feedback', 'comment', 'note'];
+
+    const [rawPages, allTeams, allPageMeta, allUsers] = await Promise.all([
+      this.pageModel.aggregate(
+        [
+          { $match: pageFilter },
+          { $sort: { updatedAt: -1 } },
+          {
+            $project: {
+              title: 1,
+              columns: 1,
+              createdAt: 1,
+              parentPageId: 1,
+              teamId: 1,
+              assignedMemberId: 1,
+              totalRows: { $size: { $ifNull: ['$rows', []] } },
+              workedRows: {
+                $filter: {
+                  input: { $ifNull: ['$rows', []] },
+                  as: 'row',
+                  cond: this.buildWorkedRowCond('row'),
+                },
+              },
+            },
+          },
+          {
+            $project: {
+              title: 1,
+              columns: 1,
+              createdAt: 1,
+              parentPageId: 1,
+              teamId: 1,
+              assignedMemberId: 1,
+              totalRows: 1,
+              remarksFilled: { $size: '$workedRows' },
+              workedSlice: { $slice: ['$workedRows', 80] },
+            },
+          },
+        ],
+        { allowDiskUse: true },
+      ),
+      this.teamModel.find().select('name managerId members').lean(),
+      this.pageModel
+        .find({ isDeleted: { $ne: true } })
+        .select('_id title parentPageId assignedMemberId teamId')
+        .lean(),
+      this.userModel.find().select('_id firstName lastName teamId').lean(),
+    ]);
+
+    const teamNameById = new Map<string, string>();
+    const memberTeamNameByUserId = new Map<string, string>();
+    for (const t of (allTeams || []) as any[]) {
+      const tid = t?._id?.toString();
+      if (!tid || !t.name) continue;
+      teamNameById.set(tid, t.name);
+      if (t.managerId) {
+        memberTeamNameByUserId.set(t.managerId.toString(), t.name);
+      }
+      if (Array.isArray(t.members)) {
+        for (const m of t.members) {
+          if (m) memberTeamNameByUserId.set(m.toString(), t.name);
+        }
+      }
+    }
+
+    const userById = new Map<string, { name: string; teamId: string }>();
+    for (const u of (allUsers || []) as any[]) {
+      const uid = u?._id?.toString();
+      if (!uid) continue;
+      const name = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+      userById.set(uid, {
+        name,
+        teamId: u.teamId ? u.teamId.toString() : '',
+      });
+    }
+
+    const pageMetaById = new Map<string, any>();
+    for (const pm of (allPageMeta || []) as any[]) {
+      if (pm?._id) pageMetaById.set(pm._id.toString(), pm);
+    }
+
+    const result = (rawPages || [])
+      .map((page: any) => {
+        if (!page) return null;
+
+        let resolvedMemberId = page.assignedMemberId ? page.assignedMemberId.toString() : '';
+        let resolvedTeamId = page.teamId ? page.teamId.toString() : '';
+        let fallbackFolderName = '';
+
+        let cursorParentId = page.parentPageId ? page.parentPageId.toString() : '';
+        const visitedParents = new Set<string>();
+        while (cursorParentId && !visitedParents.has(cursorParentId)) {
+          visitedParents.add(cursorParentId);
+          const parentMeta = pageMetaById.get(cursorParentId);
+          if (!parentMeta) break;
+          if (!resolvedMemberId && parentMeta.assignedMemberId) {
+            resolvedMemberId = parentMeta.assignedMemberId.toString();
+          }
+          if (!resolvedTeamId && parentMeta.teamId) {
+            resolvedTeamId = parentMeta.teamId.toString();
+          }
+          if (!fallbackFolderName && parentMeta.title && !/team$/i.test(String(parentMeta.title).trim())) {
+            fallbackFolderName = String(parentMeta.title).trim();
+          }
+          cursorParentId = parentMeta.parentPageId ? parentMeta.parentPageId.toString() : '';
+        }
+
+        const resolvedUser = resolvedMemberId ? userById.get(resolvedMemberId) : undefined;
+        const memberTeamIdStr = resolvedUser?.teamId || '';
+
+        const teamName =
+          (resolvedTeamId && teamNameById.get(resolvedTeamId)) ||
+          (memberTeamIdStr && teamNameById.get(memberTeamIdStr)) ||
+          (resolvedMemberId && memberTeamNameByUserId.get(resolvedMemberId)) ||
+          'Unassigned';
+
+        const assignedTo = resolvedUser?.name || fallbackFolderName || 'Unassigned';
+
+        const colMap: Record<string, string> = {};
+        if (Array.isArray(page.columns)) {
+          page.columns.forEach((col: any) => {
+            if (col && col.key) colMap[col.key] = col.name || col.key;
+          });
+        }
+
+        const remarkKeys = Object.entries(colMap)
+          .filter(([, name]) => {
+            const n = String(name || '').toLowerCase();
+            return REMARK_KEYWORDS.some((kw) => n.includes(kw)) && !n.includes('disposition');
+          })
+          .map(([key]) => key);
+
+        Object.keys(colMap).forEach((k) => {
+          const kl = k.toLowerCase();
+          if (REMARK_KEYWORDS.some((kw) => kl.includes(kw)) && !kl.includes('disposition') && !remarkKeys.includes(k)) {
+            remarkKeys.push(k);
+          }
+        });
+        if (!remarkKeys.includes('feedback_notes')) remarkKeys.push('feedback_notes');
+
+        const mappedRows: any[] = [];
+        for (const row of page.workedSlice || []) {
+          if (!row || typeof row !== 'object') continue;
+          const readable: Record<string, any> = { _rowId: String(row.id || '') };
+          Object.entries(row).forEach(([key, value]) => {
+            if (key === 'id') return;
+            if (key === 'disposition') {
+              readable.disposition = value;
+              return;
+            }
+            if (key === 'feedback_notes') {
+              readable.feedback_notes = value;
+              readable['Remarks'] = value;
+              return;
+            }
+            readable[colMap[key] || key] = value;
+          });
+          if (readable.disposition === undefined) readable.disposition = '';
+          if (readable.feedback_notes === undefined) readable.feedback_notes = '';
+          if (readable['Remarks'] === undefined) readable['Remarks'] = readable.feedback_notes || '';
+          mappedRows.push(readable);
+        }
+
+        const totalRows = page.totalRows || 0;
+        const remarksFilled = page.remarksFilled || 0;
+        const remarksEmpty = Math.max(0, totalRows - remarksFilled);
+
+        return {
+          _id: page._id ? page._id.toString() : String(page._id),
+          title: page.title || 'Untitled Sheet',
+          teamName,
+          assignedTo,
+          createdAt: page.createdAt,
+          remarkColumnNames: ['Remarks', 'feedback_notes', ...remarkKeys.map((k) => colMap[k] || k)],
+          totalRows,
+          remarksFilled,
+          remarksEmpty,
+          rows: mappedRows,
+        };
+      })
+      .filter(Boolean) as any[];
+
+    this.remarksCacheMap.set(cacheKey, { data: result, timestamp: Date.now() });
     return result;
   }
 
