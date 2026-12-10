@@ -99,6 +99,133 @@ export class DialerService {
     );
   }
 
+  private getRecordingBaseUrl(): string {
+    const explicit = process.env.DIALER_RECORDING_BASE_URL?.trim();
+    if (explicit) {
+      return explicit.replace(/\/+$/, '');
+    }
+    try {
+      return new URL(this.getApiUrl()).origin;
+    } catch {
+      return 'http://192.168.1.220';
+    }
+  }
+
+  private getRequestTimeoutMs(): number {
+    const val = Number(process.env.DIALER_REQUEST_TIMEOUT_MS);
+    return Number.isFinite(val) && val > 0 ? val : 15000;
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs = this.getRequestTimeoutMs(),
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error(`Dialer request timed out after ${timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  resolveRecordingUrl(rawPath: string): URL {
+    const trimmed = (rawPath || '').trim();
+    if (!trimmed) {
+      throw new HttpException(
+        'Recording path is required',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const baseOrigin = this.getRecordingBaseUrl();
+    let targetBase: URL;
+    try {
+      targetBase = new URL(baseOrigin);
+    } catch {
+      throw new HttpException(
+        'Invalid dialer recording base URL configuration',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    const allowedHosts = new Set<string>(['192.168.1.220', targetBase.hostname]);
+    try {
+      allowedHosts.add(new URL(this.getApiUrl()).hostname);
+    } catch {
+      // Ignore malformed env URL
+    }
+
+    if (/^https?:\/\//i.test(trimmed)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new HttpException(
+          'Invalid recording URL',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (!allowedHosts.has(parsed.hostname)) {
+        throw new HttpException(
+          'Recording URL host is not allowed',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      // Always rewrite internal LAN IP (192.168.1.220) to the configured public/active dialer origin
+      if (parsed.hostname === '192.168.1.220' && targetBase.hostname !== '192.168.1.220') {
+        return new URL(`${parsed.pathname}${parsed.search}`, targetBase);
+      }
+      return parsed;
+    }
+
+    const relative = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    return new URL(relative, targetBase);
+  }
+
+  async fetchRecordingStream(rawPath: string, rangeHeader?: string) {
+    const targetUrl = this.resolveRecordingUrl(rawPath);
+    const headers: Record<string, string> = {
+      'Bypass-Tunnel-Reminder': 'true',
+    };
+    if (rangeHeader) {
+      headers.Range = rangeHeader;
+    }
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await this.fetchWithTimeout(targetUrl.toString(), {
+        method: 'GET',
+        headers,
+      });
+    } catch (err: any) {
+      this.logger.error(
+        `Failed to fetch recording from ${targetUrl.toString()}: ${err.message}`,
+      );
+      throw new HttpException(
+        err.message || 'Failed to fetch recording from dialer',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    if (!upstreamRes.ok && upstreamRes.status !== 206) {
+      throw new HttpException(
+        `Dialer recording error: ${upstreamRes.status} ${upstreamRes.statusText}`,
+        upstreamRes.status === 404
+          ? HttpStatus.NOT_FOUND
+          : HttpStatus.BAD_GATEWAY,
+      );
+    }
+
+    return upstreamRes;
+  }
+
   private getAuthToken(): string {
     return (
       process.env.DIALER_AUTH_TOKEN ||
@@ -252,9 +379,13 @@ export class DialerService {
       let response: Response;
       const primaryUrl = this.getApiUrl();
       const localUrl = 'http://192.168.1.220/crm/adminapi/getCallLogData';
+      const allowLocalFallback =
+        primaryUrl !== localUrl &&
+        (process.env.DIALER_ENABLE_LOCAL_FALLBACK === 'true' ||
+          process.env.NODE_ENV !== 'production');
 
       try {
-        response = await fetch(primaryUrl, {
+        response = await this.fetchWithTimeout(primaryUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -264,11 +395,11 @@ export class DialerService {
           body: JSON.stringify(payload),
         });
 
-        if (!response.ok && primaryUrl !== localUrl) {
+        if (!response.ok && allowLocalFallback) {
           this.logger.warn(
             `Primary dialer URL (${primaryUrl}) returned status ${response.status}. Trying local fallback (${localUrl})...`,
           );
-          response = await fetch(localUrl, {
+          response = await this.fetchWithTimeout(localUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -279,11 +410,11 @@ export class DialerService {
           });
         }
       } catch (primaryErr: any) {
-        if (primaryUrl !== localUrl) {
+        if (allowLocalFallback) {
           this.logger.warn(
             `Primary dialer URL (${primaryUrl}) failed: ${primaryErr.message}. Trying local fallback (${localUrl})...`,
           );
-          response = await fetch(localUrl, {
+          response = await this.fetchWithTimeout(localUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
