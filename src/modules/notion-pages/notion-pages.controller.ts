@@ -108,6 +108,30 @@ export class NotionPagesController {
     });
   }
 
+  @Get('admin/assignment-logs')
+  getSheetAssignmentLogs(
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('search') search?: string,
+    @Query('userId') userId?: string,
+    @Query('team') team?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('sortOrder') sortOrder?: string,
+    @Req() req?: Request,
+  ) {
+    return this.pagesService.getSheetAssignmentLogs(req?.user, {
+      page: page ? parseInt(page, 10) : undefined,
+      limit: limit ? parseInt(limit, 10) : undefined,
+      search,
+      userId,
+      team,
+      fromDate,
+      toDate,
+      sortOrder,
+    });
+  }
+
   @Patch(':id/row-field')
   updateRowField(
     @Param('id') id: string,
