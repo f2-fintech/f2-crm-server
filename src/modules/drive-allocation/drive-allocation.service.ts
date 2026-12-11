@@ -3106,6 +3106,9 @@ export class DriveAllocationService {
     employeeId?: string;
     fileId?: string;
     search?: string;
+    fromDate?: string;
+    toDate?: string;
+    sortOrder?: string;
   }): Promise<{
     data: any[];
     total: number;
@@ -3127,6 +3130,33 @@ export class DriveAllocationService {
     if (query.employeeId) {
       const empOid = new Types.ObjectId(query.employeeId);
       filter.$or = [{ toEmployeeId: empOid }, { fromEmployeeId: empOid }];
+    }
+    if (query.fromDate || query.toDate) {
+      const parseBound = (raw: string | undefined, endOfDay: boolean): Date | null => {
+        if (!raw || !String(raw).trim()) return null;
+        const s = String(raw).trim();
+        const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (iso) {
+          const d = new Date(`${iso[1]}-${iso[2]}-${iso[3]}${endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30'}`);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+        const d = new Date(s);
+        return Number.isNaN(d.getTime()) ? null : d;
+      };
+      let fromBound = parseBound(query.fromDate, false);
+      let toBound = parseBound(query.toDate, true);
+      if (fromBound && toBound && fromBound > toBound) {
+        const sf = parseBound(query.toDate, false);
+        const st = parseBound(query.fromDate, true);
+        fromBound = sf || toBound;
+        toBound = st || fromBound;
+      }
+      const createdFilter: any = {};
+      if (fromBound) createdFilter.$gte = fromBound;
+      if (toBound) createdFilter.$lte = toBound;
+      if (Object.keys(createdFilter).length > 0) {
+        filter.createdAt = createdFilter;
+      }
     }
     if (query.search && query.search.trim()) {
       const s = query.search.trim();
@@ -3150,10 +3180,12 @@ export class DriveAllocationService {
       }
     }
 
+    const sortDirection = query.sortOrder === 'asc' ? 1 : -1;
+
     const [data, total, statsGroup] = await Promise.all([
       this.driveAllocationLogModel
         .find(filter)
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: sortDirection })
         .skip(skip)
         .limit(limit)
         .lean(),

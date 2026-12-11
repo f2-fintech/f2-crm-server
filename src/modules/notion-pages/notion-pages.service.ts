@@ -197,14 +197,47 @@ export class NotionPagesService implements OnModuleInit {
       }
     }
 
+    let effectiveAssignedMemberId: string | null = assignedMemberId;
+    if (!effectiveAssignedMemberId && parentPageId && Types.ObjectId.isValid(parentPageId)) {
+      let cursor = await this.pageModel
+        .findById(parentPageId)
+        .select('parentPageId assignedMemberId')
+        .lean();
+      const visited = new Set<string>();
+      while (cursor && !cursor.assignedMemberId && cursor.parentPageId) {
+        const pid = cursor.parentPageId.toString();
+        if (visited.has(pid)) break;
+        visited.add(pid);
+        cursor = await this.pageModel
+          .findById(pid)
+          .select('parentPageId assignedMemberId')
+          .lean();
+      }
+      if (cursor?.assignedMemberId) {
+        effectiveAssignedMemberId = cursor.assignedMemberId.toString();
+      }
+    }
+
+    const now = new Date();
+    const initialAssignmentLogs = effectiveAssignedMemberId
+      ? [
+        {
+          assignedTo: new Types.ObjectId(effectiveAssignedMemberId),
+          assignedBy: user._id,
+          assignedAt: now,
+        },
+      ]
+      : [];
+
     const page = new this.pageModel({
       ...createDto,
       parentPageId: parentPageId ? new Types.ObjectId(parentPageId) : null,
-      assignedMemberId: assignedMemberId
-        ? new Types.ObjectId(assignedMemberId)
+      assignedMemberId: effectiveAssignedMemberId
+        ? new Types.ObjectId(effectiveAssignedMemberId)
         : null,
       createdBy: user._id,
       teamId: user.teamId,
+      assignmentLogs: initialAssignmentLogs,
     });
 
     const saved = await page.save();
@@ -1632,9 +1665,12 @@ export class NotionPagesService implements OnModuleInit {
               title: 1,
               columns: 1,
               createdAt: 1,
+              updatedAt: 1,
               parentPageId: 1,
               teamId: 1,
               assignedMemberId: 1,
+              createdBy: 1,
+              assignmentLogs: 1,
               totalRows: 1,
               remarksFilled: { $size: '$workedRows' },
               workedSlice: { $slice: ['$workedRows', 80] },
@@ -1648,7 +1684,7 @@ export class NotionPagesService implements OnModuleInit {
         .find({ isDeleted: { $ne: true } })
         .select('_id title parentPageId assignedMemberId teamId')
         .lean(),
-      this.userModel.find().select('_id firstName lastName teamId').lean(),
+      this.userModel.find().select('_id firstName lastName teamId role createdAt').lean(),
     ]);
 
     const teamNameById = new Map<string, string>();
@@ -1667,7 +1703,10 @@ export class NotionPagesService implements OnModuleInit {
       }
     }
 
-    const userById = new Map<string, { name: string; teamId: string }>();
+    const userById = new Map<
+      string,
+      { name: string; teamId: string; role?: string; createdAt?: Date | string | null }
+    >();
     for (const u of (allUsers || []) as any[]) {
       const uid = u?._id?.toString();
       if (!uid) continue;
@@ -1675,6 +1714,8 @@ export class NotionPagesService implements OnModuleInit {
       userById.set(uid, {
         name,
         teamId: u.teamId ? u.teamId.toString() : '',
+        role: u.role || '',
+        createdAt: u.createdAt || null,
       });
     }
 
@@ -1769,12 +1810,26 @@ export class NotionPagesService implements OnModuleInit {
         const remarksFilled = page.remarksFilled || 0;
         const remarksEmpty = Math.max(0, totalRows - remarksFilled);
 
+        const rawAssignLogs = Array.isArray(page.assignmentLogs) ? page.assignmentLogs : [];
+        const latestAssignLog = rawAssignLogs.length > 0 ? rawAssignLogs[rawAssignLogs.length - 1] : null;
+        const assignedByUser = latestAssignLog?.assignedBy
+          ? userById.get(latestAssignLog.assignedBy.toString())
+          : page.createdBy
+            ? userById.get(page.createdBy.toString())
+            : undefined;
+        const assignedAt = latestAssignLog?.assignedAt || page.createdAt || null;
+
         return {
           _id: page._id ? page._id.toString() : String(page._id),
           title: page.title || 'Untitled Sheet',
           teamName,
           assignedTo,
+          assignedToId: resolvedMemberId || null,
+          userCreatedAt: resolvedUser?.createdAt || null,
+          assignedBy: assignedByUser?.name || '',
+          assignedAt,
           createdAt: page.createdAt,
+          updatedAt: page.updatedAt || page.createdAt,
           remarkColumnNames: ['Remarks', 'feedback_notes', ...remarkKeys.map((k) => colMap[k] || k)],
           totalRows,
           remarksFilled,
@@ -1786,6 +1841,350 @@ export class NotionPagesService implements OnModuleInit {
 
     this.remarksCacheMap.set(cacheKey, { data: result, timestamp: Date.now() });
     return result;
+  }
+
+  private parseIstDateBoundary(raw: unknown, endOfDay: boolean): Date | null {
+    if (raw === null || raw === undefined) return null;
+    const str = String(raw).trim();
+    if (!str) return null;
+
+    const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (isoMatch) {
+      const [, yyyy, mm, dd] = isoMatch;
+      const suffix = endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30';
+      const parsed = new Date(`${yyyy}-${mm}-${dd}${suffix}`);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+
+    const dmyMatch = str.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    if (dmyMatch) {
+      const [, dd, mm, yyyy] = dmyMatch;
+      const suffix = endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30';
+      const parsed = new Date(`${yyyy}-${mm}-${dd}${suffix}`);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+
+    const parsed = new Date(str);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  async getSheetAssignmentLogs(
+    user: any,
+    options?: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      userId?: string;
+      team?: string;
+      fromDate?: string;
+      toDate?: string;
+      sortOrder?: string;
+    },
+  ) {
+    const rawRole = this.normalizeRole(user?.role);
+    const isAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(rawRole);
+    const isManager = rawRole === 'MANAGER';
+    const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
+
+    const userObjId = this.toSafeObjectId(user?._id);
+    const userTeamObjId = this.toSafeObjectId(user?.teamId);
+
+    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
+
+    if (!isAdmin) {
+      if (isManager && (userObjId || userTeamObjId)) {
+        const managedTeams = await this.teamModel
+          .find({
+            isActive: { $ne: false },
+            $or: [
+              ...(userObjId ? [{ managerId: userObjId }, { members: userObjId }] : []),
+              ...(userTeamObjId ? [{ _id: userTeamObjId }] : []),
+            ],
+          })
+          .select('_id')
+          .lean();
+        const teamIds = managedTeams.map((t) => t._id);
+        pageFilter.$or = [
+          { teamId: { $in: teamIds } },
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+        ];
+      } else if (isTeamLeader && (userObjId || userTeamObjId)) {
+        pageFilter.$or = [
+          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+        ];
+      } else if (userObjId) {
+        pageFilter.$or = [
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
+        ];
+      }
+    }
+
+    const [sheets, allTeams, allPageMeta, allUsers] = await Promise.all([
+      this.pageModel.aggregate(
+        [
+          { $match: pageFilter },
+          {
+            $project: {
+              title: 1,
+              createdAt: 1,
+              updatedAt: 1,
+              parentPageId: 1,
+              teamId: 1,
+              assignedMemberId: 1,
+              createdBy: 1,
+              assignmentLogs: 1,
+              totalRows: { $size: { $ifNull: ['$rows', []] } },
+            },
+          },
+        ],
+        { allowDiskUse: true },
+      ),
+      this.teamModel.find().select('name managerId members').lean(),
+      this.pageModel
+        .find({ isDeleted: { $ne: true } })
+        .select('_id title parentPageId assignedMemberId teamId')
+        .lean(),
+      this.userModel
+        .find({ isActive: { $ne: false } })
+        .select('_id firstName lastName email role teamId createdAt')
+        .lean(),
+    ]);
+
+    const teamNameById = new Map<string, string>();
+    const memberTeamNameByUserId = new Map<string, string>();
+    for (const t of (allTeams || []) as any[]) {
+      const tid = t?._id?.toString();
+      if (!tid || !t.name) continue;
+      teamNameById.set(tid, t.name);
+      if (t.managerId) memberTeamNameByUserId.set(t.managerId.toString(), t.name);
+      if (Array.isArray(t.members)) {
+        for (const m of t.members) {
+          if (m) memberTeamNameByUserId.set(m.toString(), t.name);
+        }
+      }
+    }
+
+    const userById = new Map<
+      string,
+      { _id: string; name: string; email: string; role: string; teamId: string; createdAt: Date | null }
+    >();
+    for (const u of (allUsers || []) as any[]) {
+      const uid = u?._id?.toString();
+      if (!uid) continue;
+      userById.set(uid, {
+        _id: uid,
+        name: `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email || 'Unknown',
+        email: u.email || '',
+        role: u.role || '',
+        teamId: u.teamId ? u.teamId.toString() : '',
+        createdAt: u.createdAt || null,
+      });
+    }
+
+    const pageMetaById = new Map<string, any>();
+    for (const pm of (allPageMeta || []) as any[]) {
+      if (pm?._id) pageMetaById.set(pm._id.toString(), pm);
+    }
+
+    const allLogs: any[] = [];
+    const teamsSet = new Set<string>();
+    const sheetsCountByUser = new Map<string, number>();
+    const leadsCountByUser = new Map<string, number>();
+
+    for (const sheet of sheets || []) {
+      let resolvedMemberId = sheet.assignedMemberId ? sheet.assignedMemberId.toString() : '';
+      let resolvedTeamId = sheet.teamId ? sheet.teamId.toString() : '';
+      let fallbackFolderName = '';
+
+      let cursorParentId = sheet.parentPageId ? sheet.parentPageId.toString() : '';
+      const visited = new Set<string>();
+      while (cursorParentId && !visited.has(cursorParentId)) {
+        visited.add(cursorParentId);
+        const parentMeta = pageMetaById.get(cursorParentId);
+        if (!parentMeta) break;
+        if (!resolvedMemberId && parentMeta.assignedMemberId) {
+          resolvedMemberId = parentMeta.assignedMemberId.toString();
+        }
+        if (!resolvedTeamId && parentMeta.teamId) {
+          resolvedTeamId = parentMeta.teamId.toString();
+        }
+        if (!fallbackFolderName && parentMeta.title && !/team$/i.test(String(parentMeta.title).trim())) {
+          fallbackFolderName = String(parentMeta.title).trim();
+        }
+        cursorParentId = parentMeta.parentPageId ? parentMeta.parentPageId.toString() : '';
+      }
+
+      const resolveTeamName = (memberId: string) => {
+        const u = memberId ? userById.get(memberId) : undefined;
+        return (
+          (resolvedTeamId && teamNameById.get(resolvedTeamId)) ||
+          (u?.teamId && teamNameById.get(u.teamId)) ||
+          (memberId && memberTeamNameByUserId.get(memberId)) ||
+          'Unassigned'
+        );
+      };
+
+      const creatorId = sheet.createdBy ? sheet.createdBy.toString() : '';
+      const creatorName = creatorId ? userById.get(creatorId)?.name || 'Admin' : 'System';
+      const totalRows = Number(sheet.totalRows) || 0;
+      const sheetId = sheet._id ? sheet._id.toString() : '';
+      const sheetTitle = sheet.title || 'Untitled Sheet';
+
+      if (Array.isArray(sheet.assignmentLogs) && sheet.assignmentLogs.length > 0) {
+        sheet.assignmentLogs.forEach((al: any, idx: number) => {
+          const targetId = al?.assignedTo ? al.assignedTo.toString() : resolvedMemberId;
+          const targetUser = targetId ? userById.get(targetId) : undefined;
+          const byId = al?.assignedBy ? al.assignedBy.toString() : creatorId;
+          const byUser = byId ? userById.get(byId) : undefined;
+          const tName = resolveTeamName(targetId);
+          teamsSet.add(tName);
+
+          if (targetId) {
+            sheetsCountByUser.set(targetId, (sheetsCountByUser.get(targetId) || 0) + 1);
+            leadsCountByUser.set(targetId, (leadsCountByUser.get(targetId) || 0) + totalRows);
+          }
+
+          allLogs.push({
+            logId: `${sheetId}_${idx}`,
+            sheetId,
+            sheetTitle,
+            teamName: tName,
+            assignedToId: targetId || null,
+            assignedToName: targetUser?.name || fallbackFolderName || 'Unassigned',
+            assignedToEmail: targetUser?.email || '',
+            assignedToRole: targetUser?.role || '',
+            userCreatedAt: targetUser?.createdAt || null,
+            assignedByName: byUser?.name || creatorName,
+            assignedAt: al?.assignedAt || sheet.createdAt || null,
+            totalRows,
+            eventType: idx === 0 ? 'Assigned' : 'Reassigned',
+          });
+        });
+      } else {
+        const tName = resolveTeamName(resolvedMemberId);
+        teamsSet.add(tName);
+        if (resolvedMemberId) {
+          sheetsCountByUser.set(resolvedMemberId, (sheetsCountByUser.get(resolvedMemberId) || 0) + 1);
+          leadsCountByUser.set(resolvedMemberId, (leadsCountByUser.get(resolvedMemberId) || 0) + totalRows);
+        }
+
+        allLogs.push({
+          logId: `${sheetId}_0`,
+          sheetId,
+          sheetTitle,
+          teamName: tName,
+          assignedToId: resolvedMemberId || null,
+          assignedToName:
+            (resolvedMemberId && userById.get(resolvedMemberId)?.name) ||
+            fallbackFolderName ||
+            'Unassigned',
+          assignedToEmail: resolvedMemberId ? userById.get(resolvedMemberId)?.email || '' : '',
+          assignedToRole: resolvedMemberId ? userById.get(resolvedMemberId)?.role || '' : '',
+          userCreatedAt: resolvedMemberId ? userById.get(resolvedMemberId)?.createdAt || null : null,
+          assignedByName: creatorName,
+          assignedAt: sheet.createdAt || null,
+          totalRows,
+          eventType: 'Created & Assigned',
+        });
+      }
+    }
+
+    let filtered = [...allLogs];
+
+    if (options?.userId && options.userId !== 'ALL') {
+      filtered = filtered.filter((l) => l.assignedToId === options.userId);
+    }
+
+    if (options?.team && options.team !== 'ALL' && options.team !== 'All') {
+      filtered = filtered.filter((l) => l.teamName === options.team);
+    }
+
+    if (options?.search && options.search.trim()) {
+      const s = options.search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (l) =>
+          (l.sheetTitle && l.sheetTitle.toLowerCase().includes(s)) ||
+          (l.assignedToName && l.assignedToName.toLowerCase().includes(s)) ||
+          (l.assignedByName && l.assignedByName.toLowerCase().includes(s)) ||
+          (l.teamName && l.teamName.toLowerCase().includes(s)),
+      );
+    }
+
+    if (options?.fromDate || options?.toDate) {
+      let fromBound = this.parseIstDateBoundary(options.fromDate, false);
+      let toBound = this.parseIstDateBoundary(options.toDate, true);
+      if (fromBound && toBound && fromBound > toBound) {
+        const swappedFrom = this.parseIstDateBoundary(options.toDate, false);
+        const swappedTo = this.parseIstDateBoundary(options.fromDate, true);
+        fromBound = swappedFrom || toBound;
+        toBound = swappedTo || fromBound;
+      }
+      filtered = filtered.filter((l) => {
+        if (!l.assignedAt) return false;
+        const ts = new Date(l.assignedAt).getTime();
+        if (Number.isNaN(ts)) return false;
+        if (fromBound && ts < fromBound.getTime()) return false;
+        if (toBound && ts > toBound.getTime()) return false;
+        return true;
+      });
+    }
+
+    const sortDir = options?.sortOrder === 'asc' ? 1 : -1;
+    filtered.sort((a, b) => {
+      const ta = a.assignedAt ? new Date(a.assignedAt).getTime() : 0;
+      const tb = b.assignedAt ? new Date(b.assignedAt).getTime() : 0;
+      return (ta - tb) * sortDir;
+    });
+
+    const total = filtered.length;
+    const totalLeadsAssigned = filtered.reduce((acc, item) => acc + (Number(item.totalRows) || 0), 0);
+    const uniqueUsersCount = new Set(filtered.map((l) => l.assignedToId || l.assignedToName)).size;
+
+    const page = Math.max(1, Number(options?.page) || 1);
+    const limit = Math.max(1, Number(options?.limit) || 25);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const paginatedLogs = filtered.slice((safePage - 1) * limit, safePage * limit);
+
+    // Sort users recent-to-oldest by user creation date so newly created users appear first
+    const usersList = Array.from(userById.values())
+      .map((u) => ({
+        _id: u._id,
+        name: u.name,
+        role: u.role,
+        createdAt: u.createdAt,
+        sheetsCount: sheetsCountByUser.get(u._id) || 0,
+        leadsCount: leadsCountByUser.get(u._id) || 0,
+      }))
+      .sort((a, b) => {
+        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return tb - ta;
+      });
+
+    return {
+      data: paginatedLogs,
+      pagination: {
+        total,
+        page: safePage,
+        limit,
+        totalPages,
+        hasNextPage: safePage < totalPages,
+        hasPrevPage: safePage > 1,
+      },
+      summary: {
+        totalLogs: total,
+        totalLeadsAssigned,
+        uniqueUsersCount,
+      },
+      users: usersList,
+      teams: Array.from(teamsSet).sort(),
+    };
   }
 
   async getDashboardStats(user: any) {

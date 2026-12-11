@@ -189,6 +189,9 @@ export class DriveAllocationController {
     @Query('employeeId') employeeId?: string,
     @Query('fileId') fileId?: string,
     @Query('search') search?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('sortOrder') sortOrder?: string,
   ) {
     return await this.driveAllocationService.getAllocationHistory({
       page,
@@ -197,6 +200,9 @@ export class DriveAllocationController {
       employeeId,
       fileId,
       search,
+      fromDate,
+      toDate,
+      sortOrder,
     });
   }
 
