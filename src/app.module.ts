@@ -31,6 +31,7 @@ import { StageHistoryModule } from './modules/stage-history/stage-history.module
 import { AiSummaryModule } from './modules/ai-summary/ai-summary.module';
 import { DriveAllocationModule } from './modules/drive-allocation/drive-allocation.module';
 import { DialerModule } from './modules/dialer/dialer.module';
+import { DriveDirectoryModule } from './modules/drive-directory/drive-directory.module';
 
 @Module({
   imports: [
@@ -80,6 +81,7 @@ import { DialerModule } from './modules/dialer/dialer.module';
     AiSummaryModule,
     DriveAllocationModule,
     DialerModule,
+    DriveDirectoryModule,
   ],
   controllers: [AppController],
   providers: [AppService],
