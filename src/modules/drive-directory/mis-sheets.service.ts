@@ -128,6 +128,7 @@ export class MisSheetsService implements OnModuleInit {
   private readonly crawler = new DriveCrawler(MIS_CACHE_DIR);
   private readonly auditReports = new Map<string, any>();
   private readonly inFlightFetches = new Map<string, Promise<Buffer>>();
+  private readonly inFlightSyncs = new Map<string, Promise<any>>();
 
   private autoSyncState = {
     enabled: false,
@@ -904,6 +905,18 @@ export class MisSheetsService implements OnModuleInit {
   }
 
   async syncSingleSheet(sheetId: string) {
+    const existing = this.inFlightSyncs.get(sheetId);
+    if (existing) {
+      return existing;
+    }
+    const p = this.executeSyncSingleSheet(sheetId).finally(() => {
+      this.inFlightSyncs.delete(sheetId);
+    });
+    this.inFlightSyncs.set(sheetId, p);
+    return p;
+  }
+
+  private async executeSyncSingleSheet(sheetId: string) {
     const doc = await this.sheetModel.findOne({ sheetId }).lean();
     if (!doc) throw new NotFoundException('MIS sheet not found.');
     const now = new Date().toISOString();
