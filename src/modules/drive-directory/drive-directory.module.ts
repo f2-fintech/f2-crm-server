@@ -32,6 +32,8 @@ import {
 } from './schemas/mis-suite.schemas';
 import { DriveDirectoryController } from './drive-directory.controller';
 import { DriveDirectoryService } from './drive-directory.service';
+import { LocalDirRowStore } from './local-dir-row.store';
+import { LocalMisRowStore } from './local-mis-row.store';
 import { F2TicketsController } from './f2-tickets.controller';
 import { F2TicketsService } from './f2-tickets.service';
 import { MisSuiteController } from './mis-suite.controller';
@@ -62,12 +64,16 @@ import { CustomerLookupService } from './customer-lookup.service';
     MisSuiteController,
   ],
   providers: [
+    LocalDirRowStore,
+    LocalMisRowStore,
     DriveDirectoryService,
     F2TicketsService,
     MisSheetsService,
     CustomerLookupService,
   ],
   exports: [
+    LocalDirRowStore,
+    LocalMisRowStore,
     DriveDirectoryService,
     F2TicketsService,
     MisSheetsService,
