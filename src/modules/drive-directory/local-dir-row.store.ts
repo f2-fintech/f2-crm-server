@@ -129,6 +129,9 @@ export class LocalDirRowStore implements OnModuleInit, OnModuleDestroy {
       CREATE INDEX IF NOT EXISTS idx_dir_pan ON dir_rows(pan);
       CREATE INDEX IF NOT EXISTS idx_dir_normName ON dir_rows(normName);
       CREATE INDEX IF NOT EXISTS idx_dir_file_sheet_row ON dir_rows(fileId, sheetName, rowNum);
+
+      DELETE FROM dir_rows WHERE fileId LIKE '!_!_stg!_!_%' ESCAPE '!';
+      DELETE FROM dir_sheet_meta WHERE fileId LIKE '!_!_stg!_!_%' ESCAPE '!';
     `);
   }
 
@@ -387,15 +390,19 @@ export class LocalDirRowStore implements OnModuleInit, OnModuleDestroy {
 
   async beginFileWrite(fileId: string, sourceId: string): Promise<FileWriteSession> {
     void sourceId;
-    const stagingFileId = `__stg__${fileId}`;
+    const stagingFileId = `__stg__${fileId}__${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const delRows = this.db.prepare('DELETE FROM dir_rows WHERE fileId = ?');
     const delMeta = this.db.prepare('DELETE FROM dir_sheet_meta WHERE fileId = ?');
-    delRows.run(stagingFileId);
-    delMeta.run(stagingFileId);
 
-    const insertMeta = this.db.prepare(`
+    const upsertMeta = this.db.prepare(`
       INSERT INTO dir_sheet_meta (sourceId, folderId, folderPath, fileId, fileName, sheetName, headersJson)
       VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(fileId, sheetName) DO UPDATE SET
+        sourceId = excluded.sourceId,
+        folderId = excluded.folderId,
+        folderPath = excluded.folderPath,
+        fileName = excluded.fileName
+      RETURNING id
     `);
     const updateMetaHeaders = this.db.prepare(`
       UPDATE dir_sheet_meta SET headersJson = ? WHERE id = ?
@@ -419,7 +426,7 @@ export class LocalDirRowStore implements OnModuleInit, OnModuleDestroy {
         const sheetKey = `${r.fileId}\0${r.sheetName}`;
         let entry = sheetMap.get(sheetKey);
         if (!entry) {
-          const info = insertMeta.run(
+          const metaRow = upsertMeta.get(
             r.sourceId,
             r.folderId,
             r.folderPath || 'Root',
@@ -427,9 +434,9 @@ export class LocalDirRowStore implements OnModuleInit, OnModuleDestroy {
             r.fileName,
             r.sheetName,
             '[]',
-          );
+          ) as { id: number };
           entry = {
-            metaId: Number(info.lastInsertRowid),
+            metaId: Number(metaRow.id),
             headers: [],
             headerIdx: new Map<string, number>(),
           };

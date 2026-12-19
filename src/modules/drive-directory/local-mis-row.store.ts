@@ -124,6 +124,9 @@ export class LocalMisRowStore implements OnModuleInit, OnModuleDestroy {
       CREATE INDEX IF NOT EXISTS idx_mis_pan ON mis_rows(pan);
       CREATE INDEX IF NOT EXISTS idx_mis_aadhar ON mis_rows(aadhar);
       CREATE INDEX IF NOT EXISTS idx_mis_sheet_tab_row ON mis_rows(sheetId, sheetName, rowNum);
+
+      DELETE FROM mis_rows WHERE sheetId LIKE '!_!_stg!_!_%' ESCAPE '!';
+      DELETE FROM mis_tab_meta WHERE sheetId LIKE '!_!_stg!_!_%' ESCAPE '!';
     `);
   }
 
@@ -365,15 +368,18 @@ export class LocalMisRowStore implements OnModuleInit, OnModuleDestroy {
   }
 
   async beginSheetWrite(sheetId: string): Promise<MisWriteSession> {
-    const stagingSheetId = `__stg__${sheetId}`;
+    const stagingSheetId = `__stg__${sheetId}__${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const delRows = this.db.prepare('DELETE FROM mis_rows WHERE sheetId = ?');
     const delMeta = this.db.prepare('DELETE FROM mis_tab_meta WHERE sheetId = ?');
-    delRows.run(stagingSheetId);
-    delMeta.run(stagingSheetId);
 
-    const insertMeta = this.db.prepare(`
+    const upsertMeta = this.db.prepare(`
       INSERT INTO mis_tab_meta (sheetId, fileName, sheetName, sourceId, folderPath, headersJson)
       VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(sheetId, sheetName) DO UPDATE SET
+        fileName = excluded.fileName,
+        sourceId = excluded.sourceId,
+        folderPath = excluded.folderPath
+      RETURNING id
     `);
     const updateMetaHeaders = this.db.prepare(`
       UPDATE mis_tab_meta SET headersJson = ? WHERE id = ?
@@ -397,16 +403,16 @@ export class LocalMisRowStore implements OnModuleInit, OnModuleDestroy {
         const tabKey = `${r.sheetId}\0${r.sheetName}`;
         let entry = tabMap.get(tabKey);
         if (!entry) {
-          const info = insertMeta.run(
+          const metaRow = upsertMeta.get(
             stagingSheetId,
             r.fileName,
             r.sheetName,
             r.sourceId || 'mis_sheet',
             r.folderPath || 'Google Sheets MIS',
             '[]',
-          );
+          ) as { id: number };
           entry = {
-            metaId: Number(info.lastInsertRowid),
+            metaId: Number(metaRow.id),
             headers: [],
             headerIdx: new Map<string, number>(),
           };
