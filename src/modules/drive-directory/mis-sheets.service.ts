@@ -16,13 +16,9 @@ import {
   MisConnectedSheetDocument,
   MisSyncLog,
   MisSyncLogDocument,
-  MisRow,
-  MisRowDocument,
 } from './schemas/mis-suite.schemas';
-import {
-  DriveDirRow,
-  DriveDirRowDocument,
-} from './schemas/drive-directory.schemas';
+import { LocalDirRowStore } from './local-dir-row.store';
+import { LocalMisRow, LocalMisRowStore } from './local-mis-row.store';
 import { DriveCrawler } from './utils/crawler';
 import {
   isGoogleConfigured,
@@ -39,7 +35,6 @@ import {
   extractMonthYearLabel,
   rowHasAnyEntry,
   isValidPhoneCellValue,
-  cleanWorkbookSheets,
 } from './utils/normalizer';
 import {
   getPriorityRules,
@@ -152,10 +147,8 @@ export class MisSheetsService implements OnModuleInit {
     private readonly sheetModel: Model<MisConnectedSheetDocument>,
     @InjectModel(MisSyncLog.name)
     private readonly syncLogModel: Model<MisSyncLogDocument>,
-    @InjectModel(MisRow.name)
-    private readonly misRowModel: Model<MisRowDocument>,
-    @InjectModel(DriveDirRow.name)
-    private readonly dirRowModel: Model<DriveDirRowDocument>,
+    private readonly misStore: LocalMisRowStore,
+    private readonly rowStore: LocalDirRowStore,
   ) {
     if (!fs.existsSync(MIS_CACHE_DIR)) {
       fs.mkdirSync(MIS_CACHE_DIR, { recursive: true });
@@ -188,16 +181,65 @@ export class MisSheetsService implements OnModuleInit {
         void this.syncSingleSheet('mis_master_mis').catch((err) =>
           this.logger.warn(`Initial MASTER MIS sync skipped: ${err?.message || err}`),
         );
-      } else if ((existing.rowsCount || 0) === 0 && existing.sheetId === 'mis_master_mis') {
+      } else if (
+        ((existing.rowsCount || 0) === 0 ||
+          this.misStore.countBySheet(existing.sheetId) === 0) &&
+        existing.sheetId === 'mis_master_mis'
+      ) {
         if (existing.url !== DEFAULT_MASTER_MIS_URL) {
           await this.sheetModel.updateOne(
             { _id: existing._id },
             { $set: { url: DEFAULT_MASTER_MIS_URL } },
           );
         }
-        void this.syncSingleSheet(existing.sheetId).catch((err) =>
-          this.logger.warn(`Startup MASTER MIS sync skipped: ${err?.message || err}`),
-        );
+        const cachedCandidates = [
+          path.join(MIS_CACHE_DIR, `${existing.sheetId}.xlsx`),
+          path.join(
+            MIS_CACHE_DIR,
+            `gsheet_${existing.spreadsheetId || DEFAULT_MASTER_MIS_ID}.xlsx`,
+          ),
+        ];
+        const hitCache = cachedCandidates.find((p) => fs.existsSync(p));
+        if (hitCache) {
+          void this.indexMisWorkbook(
+            existing.sheetId,
+            existing.name || 'MASTER MIS',
+            fs.readFileSync(hitCache),
+          ).catch((err) =>
+            this.logger.warn(
+              `Startup MASTER MIS cache rebuild skipped: ${err?.message || err}`,
+            ),
+          );
+        } else {
+          void this.syncSingleSheet(existing.sheetId).catch((err) =>
+            this.logger.warn(
+              `Startup MASTER MIS sync skipped: ${err?.message || err}`,
+            ),
+          );
+        }
+      }
+
+      // Rebuild any other connected MIS sheets from local .xlsx cache if mis-row-store is empty
+      const allSheets = await this.sheetModel
+        .find({ sheetId: { $ne: 'mis_master_mis' } })
+        .lean();
+      for (const s of allSheets) {
+        if (this.misStore.countBySheet(s.sheetId) > 0) continue;
+        const candidates = [
+          path.join(MIS_CACHE_DIR, `${s.sheetId}.xlsx`),
+          ...(s.spreadsheetId
+            ? [path.join(MIS_CACHE_DIR, `gsheet_${s.spreadsheetId}.xlsx`)]
+            : []),
+        ];
+        const hit = candidates.find((p) => fs.existsSync(p));
+        if (hit) {
+          void this.indexMisWorkbook(s.sheetId, s.name || s.sheetId, fs.readFileSync(hit)).catch(
+            (err) =>
+              this.logger.warn(
+                `Startup MIS cache rebuild skipped for ${s.sheetId}: ${err?.message || err}`,
+              ),
+          );
+        }
       }
     } catch (err: any) {
       this.logger.warn(`MASTER MIS seed notice: ${err?.message || err}`);
@@ -455,16 +497,17 @@ export class MisSheetsService implements OnModuleInit {
     workbookName: string,
     buffer: Buffer,
   ) {
-    let cleanBuf = buffer;
-    try {
-      const wbClean = XLSX.read(buffer, { type: 'buffer' });
-      cleanWorkbookSheets(wbClean);
-      cleanBuf = Buffer.from(
-        XLSX.write(wbClean, { type: 'buffer', bookType: 'xlsx' }),
-      );
-    } catch {}
+    const filePath = path.join(MIS_CACHE_DIR, `${sheetId}.xlsx`);
+    fs.writeFileSync(filePath, buffer);
 
-    const wb = XLSX.read(cleanBuf, { type: 'buffer', cellDates: true });
+    const wb = XLSX.read(buffer, {
+      type: 'buffer',
+      dense: true,
+      cellDates: true,
+      cellFormula: false,
+      cellHTML: false,
+      cellStyles: false,
+    });
     const sheetNames: string[] = wb.SheetNames || [];
     const tabDetails: {
       name: string;
@@ -474,132 +517,135 @@ export class MisSheetsService implements OnModuleInit {
       changedRows: number;
     }[] = [];
 
-    await this.misRowModel.deleteMany({ sheetId });
+    const misWriter = await this.misStore.beginSheetWrite(sheetId);
     let totalIndexed = 0;
 
-    for (const tabName of sheetNames) {
-      const ws = wb.Sheets[tabName];
-      if (!ws) continue;
-      const rawRows: any[][] = xlsxUtils.sheet_to_json(ws, {
-        header: 1,
-        raw: true,
-        defval: '',
-      });
-      if (!rawRows?.length) continue;
+    try {
+      for (const tabName of sheetNames) {
+        const ws = wb.Sheets[tabName];
+        if (!ws) continue;
+        const rawRows: any[][] = xlsxUtils.sheet_to_json(ws, {
+          header: 1,
+          raw: true,
+          defval: '',
+        });
+        delete wb.Sheets[tabName];
+        if (!rawRows?.length) continue;
 
-      const hIdx = this.detectHeaderRowIndex(rawRows);
-      const headers = (rawRows[hIdx] || []).map((h: any, idx: number) =>
-        String(h || `Column_${idx + 1}`).trim(),
-      );
-      const colDet = this.detectPhoneColumnFromRows(
-        headers,
-        rawRows.slice(hIdx + 1, hIdx + 31),
-      );
+        const hIdx = this.detectHeaderRowIndex(rawRows);
+        const headers = (rawRows[hIdx] || []).map((h: any, idx: number) =>
+          String(h || `Column_${idx + 1}`).trim(),
+        );
+        const colDet = this.detectPhoneColumnFromRows(
+          headers,
+          rawRows.slice(hIdx + 1, hIdx + 31),
+        );
 
-      let nameCol = -1;
-      let panCol = -1;
-      let lenderCol = -1;
-      let amtCol = -1;
-      let statusCol = -1;
-      let cityCol = -1;
-      let stateCol = -1;
-      let aadharCol = -1;
+        let nameCol = -1;
+        let panCol = -1;
+        let lenderCol = -1;
+        let amtCol = -1;
+        let statusCol = -1;
+        let cityCol = -1;
+        let stateCol = -1;
+        let aadharCol = -1;
 
-      headers.forEach((h, c) => {
-        const cls = classifyHeader(h);
-        if (cls === 'name' && nameCol === -1) nameCol = c;
-        if (cls === 'pan' && panCol === -1) panCol = c;
-        if (cls === 'lender' && lenderCol === -1) lenderCol = c;
-        if (cls === 'amount' && amtCol === -1) amtCol = c;
-        if (cls === 'status' && statusCol === -1) statusCol = c;
-        if (cls === 'city' && cityCol === -1) cityCol = c;
-        if (cls === 'state' && stateCol === -1) stateCol = c;
-        if (/aadhar|aadhaar|uid/i.test(h) && aadharCol === -1) aadharCol = c;
-      });
+        headers.forEach((h, c) => {
+          const cls = classifyHeader(h);
+          if (cls === 'name' && nameCol === -1) nameCol = c;
+          if (cls === 'pan' && panCol === -1) panCol = c;
+          if (cls === 'lender' && lenderCol === -1) lenderCol = c;
+          if (cls === 'amount' && amtCol === -1) amtCol = c;
+          if (cls === 'status' && statusCol === -1) statusCol = c;
+          if (cls === 'city' && cityCol === -1) cityCol = c;
+          if (cls === 'state' && stateCol === -1) stateCol = c;
+          if (/aadhar|aadhaar|uid/i.test(h) && aadharCol === -1) aadharCol = c;
+        });
 
-      const batch: any[] = [];
-      let tabRows = 0;
-      let tabPhones = 0;
+        const batch: Omit<LocalMisRow, '_id'>[] = [];
+        let tabRows = 0;
+        let tabPhones = 0;
 
-      for (let r = hIdx + 1; r < rawRows.length; r++) {
-        const row = rawRows[r];
-        if (!row || !rowHasAnyEntry(row, headers)) continue;
-        const rowObj: Record<string, any> = {};
-        const textParts: string[] = [];
-        for (let c = 0; c < Math.max(headers.length, row.length); c++) {
-          const h = headers[c] || `Column_${c + 1}`;
-          const val = extractSafeCellValue(row[c], h);
-          rowObj[h] = val;
-          if (val !== '' && val !== null && val !== undefined) {
-            textParts.push(String(val));
+        for (let r = hIdx + 1; r < rawRows.length; r++) {
+          const row = rawRows[r];
+          if (!row || !rowHasAnyEntry(row, headers)) continue;
+          const rowObj: Record<string, any> = {};
+          for (let c = 0; c < Math.max(headers.length, row.length); c++) {
+            const h = headers[c] || `Column_${c + 1}`;
+            const val = extractSafeCellValue(row[c], h);
+            rowObj[h] = val;
+          }
+          const rawPhoneCell = rowObj[colDet.name] ?? '';
+          const phoneRes = normalizePhone(rawPhoneCell);
+          const normPhone = phoneRes.normalized;
+          const secondaryPhone = phoneRes.allPhones[1] || null;
+          if (normPhone) tabPhones++;
+
+          const rawName = nameCol >= 0 ? String(row[nameCol] || '').trim() : '';
+          const { normalized: normName, original: origName } =
+            normalizeName(rawName);
+          const pan = panCol >= 0 ? normalizePan(row[panCol]) : null;
+          const aadhar =
+            aadharCol >= 0
+              ? String(row[aadharCol] || '').replace(/\D/g, '') || null
+              : null;
+
+          batch.push({
+            sheetId,
+            fileName: workbookName,
+            sheetName: tabName,
+            sourceId: 'mis_sheet',
+            folderPath: 'Google Sheets MIS',
+            rowNum: r + 1,
+            customerName: origName || null,
+            normName: normName || null,
+            phoneRaw: phoneRes.original || null,
+            normPhone,
+            secondaryPhone,
+            pan,
+            aadhar,
+            city: cityCol >= 0 ? String(row[cityCol] || '').trim() || null : null,
+            state:
+              stateCol >= 0 ? String(row[stateCol] || '').trim() || null : null,
+            lender:
+              lenderCol >= 0 ? String(rowObj[headers[lenderCol]] || '').trim() || null : null,
+            loanAmount:
+              amtCol >= 0 ? String(rowObj[headers[amtCol]] || '').trim() || null : null,
+            statusVal:
+              statusCol >= 0
+                ? String(rowObj[headers[statusCol]] || '').trim() || 'Active'
+                : 'Active',
+            searchText: '',
+            rawRow: rowObj,
+          });
+          tabRows++;
+          totalIndexed++;
+          if (batch.length >= 1500) {
+            await misWriter.appendBatch(batch.splice(0, batch.length));
           }
         }
-        const rawPhoneCell = rowObj[colDet.name] ?? '';
-        const phoneRes = normalizePhone(rawPhoneCell);
-        const normPhone = phoneRes.normalized;
-        const secondaryPhone = phoneRes.allPhones[1] || null;
-        if (normPhone) tabPhones++;
-
-        const rawName = nameCol >= 0 ? String(row[nameCol] || '').trim() : '';
-        const { normalized: normName, original: origName } =
-          normalizeName(rawName);
-        const pan =
-          panCol >= 0 ? normalizePan(row[panCol]) : null;
-        const aadhar =
-          aadharCol >= 0
-            ? String(row[aadharCol] || '').replace(/\D/g, '') || null
-            : null;
-
-        batch.push({
-          sheetId,
-          fileName: workbookName,
-          sheetName: tabName,
-          sourceId: 'mis_sheet',
-          folderPath: 'Google Sheets MIS',
-          rowNum: r + 1,
-          customerName: origName || null,
-          normName: normName || null,
-          phoneRaw: phoneRes.original || null,
-          normPhone,
-          secondaryPhone,
-          pan,
-          aadhar,
-          city: cityCol >= 0 ? String(row[cityCol] || '').trim() || null : null,
-          state:
-            stateCol >= 0 ? String(row[stateCol] || '').trim() || null : null,
-          lender:
-            lenderCol >= 0 ? String(rowObj[headers[lenderCol]] || '').trim() || null : null,
-          loanAmount:
-            amtCol >= 0 ? String(rowObj[headers[amtCol]] || '').trim() || null : null,
-          statusVal:
-            statusCol >= 0
-              ? String(rowObj[headers[statusCol]] || '').trim() || 'Active'
-              : 'Active',
-          searchText: textParts.join(' '),
-          rawRow: rowObj,
-        });
-        tabRows++;
-        totalIndexed++;
-        if (batch.length >= 1500) {
-          await this.misRowModel.insertMany(batch.splice(0, batch.length), {
-            ordered: false,
-          });
+        if (batch.length) {
+          await misWriter.appendBatch(batch.splice(0, batch.length));
         }
+        tabDetails.push({
+          name: tabName,
+          rows: tabRows,
+          phones: tabPhones,
+          newRows: tabRows,
+          changedRows: 0,
+        });
       }
-      if (batch.length) {
-        await this.misRowModel.insertMany(batch, { ordered: false });
-      }
-      tabDetails.push({
-        name: tabName,
-        rows: tabRows,
-        phones: tabPhones,
-        newRows: tabRows,
-        changedRows: 0,
-      });
-    }
 
-    const filePath = path.join(MIS_CACHE_DIR, `${sheetId}.xlsx`);
-    fs.writeFileSync(filePath, cleanBuf);
+      if (totalIndexed > 0) {
+        await misWriter.commit();
+      } else {
+        await misWriter.abort();
+        this.misStore.deleteBySheet(sheetId);
+      }
+    } catch (err) {
+      await misWriter.abort();
+      throw err;
+    }
 
     return { totalIndexed, sheetNames, tabDetails, filePath };
   }
@@ -930,10 +976,8 @@ export class MisSheetsService implements OnModuleInit {
   }
 
   async deleteSheet(sheetId: string) {
-    await Promise.all([
-      this.sheetModel.deleteOne({ sheetId }),
-      this.misRowModel.deleteMany({ sheetId }),
-    ]);
+    await this.sheetModel.deleteOne({ sheetId });
+    this.misStore.deleteBySheet(sheetId);
     this.autoSyncState.syncVersion++;
     return { success: true, message: 'MIS Sheet removed.' };
   }
@@ -1163,9 +1207,7 @@ export class MisSheetsService implements OnModuleInit {
     const byPhone = new Map<string, any[]>();
     for (let i = 0; i < uniquePhones.length; i += 500) {
       const slice = uniquePhones.slice(i, i + 500);
-      const docs = await this.dirRowModel
-        .find({ normPhone: { $in: slice } })
-        .lean();
+      const docs = this.rowStore.findByPhones(slice);
       for (const d of docs) {
         if (!d.normPhone) continue;
         const arr = byPhone.get(d.normPhone) || [];
@@ -1304,10 +1346,7 @@ export class MisSheetsService implements OnModuleInit {
   }
 
   async getDateColumns(sheetId?: string, tabName?: string) {
-    const q: any = {};
-    if (sheetId && sheetId !== 'all') q.sheetId = sheetId;
-    if (tabName && tabName !== 'all') q.sheetName = tabName;
-    const sample = await this.misRowModel.find(q).limit(50).lean();
+    const sample = this.misStore.getSampleRows(sheetId, tabName, 50);
     const cols = new Set<string>(['CASE CREATED DATE']);
     for (const doc of sample) {
       for (const k of Object.keys(doc.rawRow || {})) {
@@ -1322,10 +1361,7 @@ export class MisSheetsService implements OnModuleInit {
     tabName?: string,
     dateColumn = 'CASE CREATED DATE',
   ) {
-    const q: any = {};
-    if (sheetId && sheetId !== 'all') q.sheetId = sheetId;
-    if (tabName && tabName !== 'all') q.sheetName = tabName;
-    const docs = await this.misRowModel.find(q).lean();
+    const docs = this.misStore.getRowsByFilter(sheetId, tabName, false);
     const hist: Record<string, { count: number; rawSample: string }> = {};
     for (const doc of docs) {
       const raw = doc.rawRow || {};
@@ -1367,11 +1403,8 @@ export class MisSheetsService implements OnModuleInit {
     const today = new Date().toISOString().slice(0, 10);
     const targetIso = parseDateToIso(body?.date || today) || today;
     const dateColumn = body?.dateColumn || 'CASE CREATED DATE';
-    const q: any = {};
-    if (body?.sheetId && body.sheetId !== 'all') q.sheetId = body.sheetId;
-    if (body?.tabName && body.tabName !== 'all') q.sheetName = body.tabName;
 
-    const docs = await this.misRowModel.find(q).sort({ rowNum: 1 }).lean();
+    const docs = this.misStore.getRowsByFilter(body?.sheetId, body?.tabName, true);
     const matchedEntries: any[] = [];
     const dateHistogram: Record<string, { count: number; rawSample: string }> = {};
     const detectedCols = new Set<string>(['CASE CREATED DATE']);
@@ -1726,9 +1759,7 @@ export class MisSheetsService implements OnModuleInit {
     const recordsByPhone: Record<string, any[]> = {};
     for (let i = 0; i < uniquePhones.length; i += 500) {
       const slice = uniquePhones.slice(i, i + 500);
-      const docs = await this.dirRowModel
-        .find({ normPhone: { $in: slice } })
-        .lean();
+      const docs = this.rowStore.findByPhones(slice);
       for (const d of docs) {
         if (!d.normPhone) continue;
         (recordsByPhone[d.normPhone] ||= []).push({

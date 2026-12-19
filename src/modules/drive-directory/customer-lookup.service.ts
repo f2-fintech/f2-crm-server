@@ -10,17 +10,13 @@ import * as XLSXNamespace from 'xlsx';
 import {
   MisConnectedSheet,
   MisConnectedSheetDocument,
-  MisRow,
-  MisRowDocument,
   MisRecordCheck,
   MisRecordCheckDocument,
   MisRecordRemark,
   MisRecordRemarkDocument,
 } from './schemas/mis-suite.schemas';
-import {
-  DriveDirRow,
-  DriveDirRowDocument,
-} from './schemas/drive-directory.schemas';
+import { LocalDirRowStore } from './local-dir-row.store';
+import { LocalMisRowStore } from './local-mis-row.store';
 import { F2TicketsService } from './f2-tickets.service';
 import {
   normalizePhone,
@@ -58,19 +54,13 @@ function isValidEntry(str: string): boolean {
   return !BAD_VALS.has(str.toLowerCase());
 }
 
-function escapeRegex(val: string): string {
-  return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 @Injectable()
 export class CustomerLookupService {
   constructor(
     @InjectModel(MisConnectedSheet.name)
     private readonly sheetModel: Model<MisConnectedSheetDocument>,
-    @InjectModel(MisRow.name)
-    private readonly misRowModel: Model<MisRowDocument>,
-    @InjectModel(DriveDirRow.name)
-    private readonly dirRowModel: Model<DriveDirRowDocument>,
+    private readonly misStore: LocalMisRowStore,
+    private readonly rowStore: LocalDirRowStore,
     @InjectModel(MisRecordCheck.name)
     private readonly checkModel: Model<MisRecordCheckDocument>,
     @InjectModel(MisRecordRemark.name)
@@ -354,59 +344,16 @@ export class CustomerLookupService {
 
     const cleanDigits = query.replace(/\D/g, '');
     const cleanAlpha = query.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-    const esc = escapeRegex(query);
-
-    let filter: any = {};
-    if (field === 'phone') {
-      const p10 =
-        cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
-      if (p10.length === 10) {
-        filter = { $or: [{ normPhone: p10 }, { secondaryPhone: p10 }] };
-      } else {
-        const ep = escapeRegex(p10);
-        filter = {
-          $or: [
-            { normPhone: { $regex: ep, $options: 'i' } },
-            { phoneRaw: { $regex: ep, $options: 'i' } },
-          ],
-        };
-      }
-    } else if (field === 'pan') {
-      const ep = escapeRegex(cleanAlpha);
-      filter =
-        cleanAlpha.length === 10
-          ? { pan: cleanAlpha }
-          : {
-              $or: [
-                { pan: { $regex: ep, $options: 'i' } },
-                { searchText: { $regex: ep, $options: 'i' } },
-              ],
-            };
-    } else if (field === 'aadhar') {
-      const ed = escapeRegex(cleanDigits || query);
-      filter = {
-        $or: [
-          { aadhar: { $regex: ed, $options: 'i' } },
-          { searchText: { $regex: ed, $options: 'i' } },
-        ],
-      };
-    } else {
-      const ed = escapeRegex(cleanDigits || query);
-      const ea = escapeRegex(cleanAlpha || query);
-      filter = {
-        $or: [
-          { normPhone: { $regex: ed, $options: 'i' } },
-          { secondaryPhone: { $regex: ed, $options: 'i' } },
-          { pan: { $regex: ea, $options: 'i' } },
-          { customerName: { $regex: esc, $options: 'i' } },
-          { searchText: { $regex: esc, $options: 'i' } },
-        ],
-      };
-    }
 
     const [misDocs, totalMisInDb, sheetsList] = await Promise.all([
-      this.misRowModel.find(filter).limit(50).lean(),
-      this.misRowModel.countDocuments(),
+      this.misStore.searchForCustomerLookup({
+        field,
+        query,
+        cleanDigits,
+        cleanAlpha,
+        limit: 50,
+      }),
+      Promise.resolve(this.misStore.countAll()),
       this.sheetModel.find().select('sheetId priorityRank').lean(),
     ]);
 
@@ -429,22 +376,13 @@ export class CustomerLookupService {
       };
     }
 
-    const dirFilter: any =
-      field === 'phone' && cleanDigits.length >= 10
-        ? { normPhone: cleanDigits.slice(-10) }
-        : field === 'pan' && cleanAlpha.length === 10
-          ? { pan: cleanAlpha }
-          : {
-              $or: [
-                ...(cleanDigits.length >= 6
-                  ? [{ normPhone: { $regex: escapeRegex(cleanDigits.slice(-10)) } }]
-                  : []),
-                { pan: { $regex: escapeRegex(cleanAlpha || query), $options: 'i' } },
-                { customerName: { $regex: esc, $options: 'i' } },
-                { searchText: { $regex: esc, $options: 'i' } },
-              ],
-            };
-    const dirDocs = await this.dirRowModel.find(dirFilter).limit(40).lean();
+    const dirDocs = await this.rowStore.searchForCustomerLookup({
+      field,
+      query,
+      cleanDigits,
+      cleanAlpha,
+      limit: 40,
+    });
 
     const allIds = [
       ...misDocs.map((d: any) => d._id.toString()),
@@ -533,10 +471,9 @@ export class CustomerLookupService {
 
     const seenDirIds = new Set(driveRecords.map((d) => d.id));
     if (candidatePhones.size > 0) {
-      const extraDir = await this.dirRowModel
-        .find({ normPhone: { $in: Array.from(candidatePhones) } })
-        .limit(30)
-        .lean();
+      const extraDir = this.rowStore
+        .findByPhones(Array.from(candidatePhones))
+        .slice(0, 30);
       for (const ed of extraDir) {
         const sid = (ed as any)._id.toString();
         if (!seenDirIds.has(sid)) {
@@ -749,10 +686,8 @@ export class CustomerLookupService {
     for (let i = 0; i < phones.length; i += CHUNK) {
       const slice = phones.slice(i, i + CHUNK);
       const [mDocs, dDocs] = await Promise.all([
-        this.misRowModel
-          .find({ $or: [{ normPhone: { $in: slice } }, { secondaryPhone: { $in: slice } }] })
-          .lean(),
-        this.dirRowModel.find({ normPhone: { $in: slice } }).lean(),
+        Promise.resolve(this.misStore.findByPhones(slice)),
+        Promise.resolve(this.rowStore.findByPhones(slice)),
       ]);
       for (const m of mDocs) {
         for (const p of [m.normPhone, m.secondaryPhone]) {

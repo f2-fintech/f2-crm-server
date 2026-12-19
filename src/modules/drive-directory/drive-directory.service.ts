@@ -6,7 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { Model } from 'mongoose';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
@@ -20,8 +20,6 @@ import {
   DriveDirFileDocument,
   DriveDirSheet,
   DriveDirSheetDocument,
-  DriveDirRow,
-  DriveDirRowDocument,
   DriveDirSyncRun,
   DriveDirSyncRunDocument,
   DriveDirSyncError,
@@ -29,6 +27,11 @@ import {
   DriveDirStatsSummary,
   DriveDirStatsSummaryDocument,
 } from './schemas/drive-directory.schemas';
+import {
+  FileWriteSession,
+  LocalDirRow,
+  LocalDirRowStore,
+} from './local-dir-row.store';
 import { DriveCrawler, DiscoveredFile } from './utils/crawler';
 import {
   normalizePhone,
@@ -49,7 +52,6 @@ import {
   determineLeadPriority,
   syncPriorityRulesWithDirectoriesAndFiles,
 } from './utils/priority';
-import { parseRecordKey } from './utils/record-key';
 
 const XLSX: any = (XLSXNamespace as any).default || XLSXNamespace;
 const xlsxUtils: any = XLSX.utils || (XLSXNamespace as any).utils;
@@ -103,14 +105,13 @@ export class DriveDirectoryService {
     private readonly fileModel: Model<DriveDirFileDocument>,
     @InjectModel(DriveDirSheet.name)
     private readonly sheetModel: Model<DriveDirSheetDocument>,
-    @InjectModel(DriveDirRow.name)
-    private readonly rowModel: Model<DriveDirRowDocument>,
     @InjectModel(DriveDirSyncRun.name)
     private readonly syncRunModel: Model<DriveDirSyncRunDocument>,
     @InjectModel(DriveDirSyncError.name)
     private readonly syncErrorModel: Model<DriveDirSyncErrorDocument>,
     @InjectModel(DriveDirStatsSummary.name)
     private readonly statsSummaryModel: Model<DriveDirStatsSummaryDocument>,
+    private readonly rowStore: LocalDirRowStore,
   ) {}
 
   private escapeRegex(val: string): string {
@@ -203,7 +204,7 @@ export class DriveDirectoryService {
   }
 
   async recomputeStatsSummary() {
-    const [fileAgg, foldersCount, indexedRows, phoneStats, nameAgg, lastRun] =
+    const [fileAgg, foldersCount, indexedRows, phoneStats, lastRun] =
       await Promise.all([
         this.fileModel.aggregate([
           { $match: { isSkippedDuplicate: { $ne: 1 } } },
@@ -218,30 +219,17 @@ export class DriveDirectoryService {
           },
         ]),
         this.folderModel.countDocuments(),
-        this.rowModel.countDocuments(),
-        this.rowModel.aggregate([
-          { $match: { normPhone: { $nin: [null, ''] } } },
-          { $group: { _id: '$normPhone', cnt: { $sum: 1 } } },
-          {
-            $group: {
-              _id: null,
-              uniquePhones: { $sum: 1 },
-              duplicateGroups: {
-                $sum: { $cond: [{ $gt: ['$cnt', 1] }, 1, 0] },
-              },
-            },
-          },
-        ]),
-        this.rowModel.aggregate([
-          { $match: { normName: { $nin: [null, ''] } } },
-          { $group: { _id: '$normName' } },
-          { $count: 'count' },
-        ]),
+        Promise.resolve(this.rowStore.countAll()),
+        Promise.resolve(this.rowStore.getOverviewPhoneAndNameStats()),
         this.syncRunModel.findOne().sort({ startedAt: -1 }).lean(),
       ]);
 
     const fStats = fileAgg?.[0] || {};
-    const pStats = phoneStats?.[0] || {};
+    const pStats = phoneStats || {
+      uniquePhones: 0,
+      duplicateGroups: 0,
+      uniqueNames: 0,
+    };
     const effectiveRows = fStats.totalRows > 0 ? fStats.totalRows : indexedRows;
 
     const summary = {
@@ -252,7 +240,7 @@ export class DriveDirectoryService {
       totalRows: effectiveRows,
       indexedRows: effectiveRows,
       uniquePhones: pStats.uniquePhones || 0,
-      uniqueNames: nameAgg?.[0]?.count || 0,
+      uniqueNames: pStats.uniqueNames || 0,
       duplicateGroups: pStats.duplicateGroups || 0,
       totalSizeBytes: fStats.totalSizeBytes || 0,
       updatedAt: new Date().toISOString(),
@@ -521,6 +509,7 @@ export class DriveDirectoryService {
     fileName: string,
     sheetName: string,
     worksheet: any,
+    fileWriter: FileWriteSession,
   ): Promise<{ rowsIndexed: number; colsCount: number; headers: string[] }> {
     let rawRows: any[][] = [];
     if (Array.isArray(worksheet) && worksheet.length > 0) {
@@ -629,8 +618,9 @@ export class DriveDirectoryService {
 
     const totalDataRows = rawRows.length - (headerIndex >= 0 ? 1 : 0);
     let rowsIndexed = 0;
-    let batch: any[] = [];
-    const BATCH_LIMIT = 1500;
+    const PROGRESS_STEP = 1500;
+    const WRITE_BATCH = 2000;
+    let batch: Omit<LocalDirRow, '_id'>[] = [];
 
     for (let r = 0; r < rawRows.length; r++) {
       if (r === headerIndex) continue;
@@ -639,7 +629,6 @@ export class DriveDirectoryService {
 
       const excelRowNum = r + 1;
       const rowObj: Record<string, any> = {};
-      const textParts: string[] = [];
 
       let rawName = '';
       let rawPhone = '';
@@ -665,7 +654,6 @@ export class DriveDirectoryService {
 
         if (val !== '' && val !== null && val !== undefined) {
           hasData = true;
-          textParts.push(String(val));
         }
 
         if (phoneCols.includes(c)) {
@@ -725,15 +713,18 @@ export class DriveDirectoryService {
         lender: rawLender || null,
         loanAmount: rawAmount ? String(rawAmount) : null,
         statusVal: rawStatus || null,
-        searchText: textParts.join(' '),
+        searchText: '',
         rawRow: rowObj,
       });
 
       rowsIndexed++;
 
-      if (batch.length >= BATCH_LIMIT) {
-        await this.rowModel.insertMany(batch, { ordered: false });
+      if (batch.length >= WRITE_BATCH) {
+        await fileWriter.appendBatch(batch);
         batch = [];
+      }
+
+      if (rowsIndexed % PROGRESS_STEP === 0) {
         this.progress = {
           ...this.progress,
           stage: 'indexing',
@@ -747,7 +738,8 @@ export class DriveDirectoryService {
     }
 
     if (batch.length > 0) {
-      await this.rowModel.insertMany(batch, { ordered: false });
+      await fileWriter.appendBatch(batch);
+      batch = [];
     }
 
     return { rowsIndexed, colsCount, headers };
@@ -778,25 +770,22 @@ export class DriveDirectoryService {
         .findOne({ sourceId, fileId: file.id })
         .lean();
       if (existingFile) {
-        const realRowsCount = await this.rowModel.countDocuments({
-          sourceId,
-          fileId: file.id,
-        });
+        const realRowsCount = this.rowStore.countByFile(sourceId, file.id);
         if (
           existingFile.fileName !== file.name &&
           existingFile.status === 'indexed' &&
           realRowsCount > 0
         ) {
-          await Promise.all([
-            this.fileModel.updateOne(
-              { sourceId, fileId: file.id },
-              { $set: { fileName: file.name, folderPath: file.folderPath } },
-            ),
-            this.rowModel.updateMany(
-              { sourceId, fileId: file.id },
-              { $set: { fileName: file.name, folderPath: file.folderPath } },
-            ),
-          ]);
+          await this.fileModel.updateOne(
+            { sourceId, fileId: file.id },
+            { $set: { fileName: file.name, folderPath: file.folderPath } },
+          );
+          await this.rowStore.updateFileMeta(
+            sourceId,
+            file.id,
+            file.name,
+            file.folderPath,
+          );
           return {
             sheetsIndexed: existingFile.sheetsCount || 1,
             totalRows: existingFile.totalRows || 0,
@@ -898,9 +887,7 @@ export class DriveDirectoryService {
     const rowsBefore =
       oldFileDoc && oldFileDoc.totalRows !== undefined ? oldFileDoc.totalRows : null;
 
-    const fileBuf = fs.readFileSync(dl.filePath);
-    const workbook = XLSX.read(fileBuf, {
-      type: 'buffer',
+    const workbook = XLSX.readFile(dl.filePath, {
       dense: true,
       cellFormula: false,
       cellHTML: false,
@@ -911,61 +898,73 @@ export class DriveDirectoryService {
     const sheetNames: string[] = workbook.SheetNames || [];
     let fileTotalRows = 0;
     const newHeaders: Record<string, string[]> = {};
+    const fileWriter = await this.rowStore.beginFileWrite(file.id, sourceId);
 
-    await Promise.all([
-      this.rowModel.deleteMany({ sourceId, fileId: file.id }),
-      this.sheetModel.deleteMany({ sourceId, fileId: file.id }),
-    ]);
+    try {
+      await this.sheetModel.deleteMany({ sourceId, fileId: file.id });
 
-    for (let sIdx = 0; sIdx < sheetNames.length; sIdx++) {
-      const sheetName = sheetNames[sIdx];
-      const worksheet = workbook.Sheets[sheetName];
-      this.progress = {
-        ...this.progress,
-        stage: 'indexing',
-        message: `Reading worksheet "${sheetName}" in ${file.name}...`,
-        currentFile: file.name,
-        currentSheet: sheetName,
-      };
-      try {
-        const { rowsIndexed, colsCount, headers } = await this.indexSheet(
-          sourceId,
-          file.folderId,
-          file.folderPath,
-          file.id,
-          file.name,
-          sheetName,
-          worksheet,
-        );
-        fileTotalRows += rowsIndexed;
-        newHeaders[sheetName] = headers;
-        await this.sheetModel.findOneAndUpdate(
-          { fileId: file.id, sheetName },
-          {
-            $set: {
-              sourceId,
-              fileId: file.id,
-              sheetName,
-              sheetIndex: sIdx,
-              rowsCount: rowsIndexed,
-              colsCount,
-              headers,
-              isIndexed: true,
-              status: 'indexed',
+      for (let sIdx = 0; sIdx < sheetNames.length; sIdx++) {
+        const sheetName = sheetNames[sIdx];
+        const worksheet = workbook.Sheets[sheetName];
+        this.progress = {
+          ...this.progress,
+          stage: 'indexing',
+          message: `Reading worksheet "${sheetName}" in ${file.name}...`,
+          currentFile: file.name,
+          currentSheet: sheetName,
+        };
+        try {
+          const { rowsIndexed, colsCount, headers } = await this.indexSheet(
+            sourceId,
+            file.folderId,
+            file.folderPath,
+            file.id,
+            file.name,
+            sheetName,
+            worksheet,
+            fileWriter,
+          );
+          delete workbook.Sheets[sheetName];
+          fileTotalRows += rowsIndexed;
+          newHeaders[sheetName] = headers;
+          await this.sheetModel.findOneAndUpdate(
+            { fileId: file.id, sheetName },
+            {
+              $set: {
+                sourceId,
+                fileId: file.id,
+                sheetName,
+                sheetIndex: sIdx,
+                rowsCount: rowsIndexed,
+                colsCount,
+                headers,
+                isIndexed: true,
+                status: 'indexed',
+              },
             },
-          },
-          { upsert: true },
-        );
-      } catch (err: any) {
-        await this.syncErrorModel.create({
-          sourceId,
-          fileId: file.id,
-          fileName: file.name,
-          sheetName,
-          errorMessage: err?.message || 'Sheet indexing error',
-          timestamp: new Date().toISOString(),
-        });
+            { upsert: true },
+          );
+        } catch (err: any) {
+          await this.syncErrorModel.create({
+            sourceId,
+            fileId: file.id,
+            fileName: file.name,
+            sheetName,
+            errorMessage: err?.message || 'Sheet indexing error',
+            timestamp: new Date().toISOString(),
+          });
+        }
       }
+
+      if (fileTotalRows > 0) {
+        await fileWriter.commit();
+      } else {
+        await fileWriter.abort();
+        this.rowStore.deleteByFile(sourceId, file.id);
+      }
+    } catch (err) {
+      await fileWriter.abort();
+      throw err;
     }
 
     await this.fileModel.findOneAndUpdate(
@@ -1207,7 +1206,7 @@ export class DriveDirectoryService {
     const [filesCount, sheetsCount, recordsCount] = await Promise.all([
       this.fileModel.countDocuments({ isSkippedDuplicate: { $ne: 1 } }),
       this.sheetModel.countDocuments(),
-      this.rowModel.countDocuments(),
+      Promise.resolve(this.rowStore.countAll()),
     ]);
     this.cachedScopeCounts = { filesCount, sheetsCount, recordsCount, ts: now };
     return this.cachedScopeCounts;
@@ -1241,61 +1240,12 @@ export class DriveDirectoryService {
       };
     }
 
-    let filter: any = {};
-    if (searchType === 'phone') {
-      const { normalized } = normalizePhone(query);
-      const targetPhone = normalized || query.replace(/\D/g, '');
-      const escapedPhone = this.escapeRegex(targetPhone);
-      const escapedRaw = this.escapeRegex(query);
-      filter = {
-        $or: [
-          { normPhone: targetPhone },
-          ...(escapedPhone
-            ? [{ normPhone: { $regex: escapedPhone, $options: 'i' } }]
-            : []),
-          { phoneRaw: { $regex: escapedRaw, $options: 'i' } },
-        ],
-      };
-    } else if (searchType === 'name') {
-      const { normalized: normQueryName } = normalizeName(query);
-      const escNorm = this.escapeRegex(normQueryName);
-      const escRaw = this.escapeRegex(query);
-      filter = {
-        $or: [
-          { normName: normQueryName },
-          { normName: { $regex: escNorm, $options: 'i' } },
-          { customerName: { $regex: escRaw, $options: 'i' } },
-        ],
-      };
-    } else {
-      const { normalized: normQueryPhone } = normalizePhone(query);
-      const { normalized: normQueryName } = normalizeName(query);
-      const targetPhone =
-        normQueryPhone || (/\d{5,}/.test(query) ? query.replace(/\D/g, '') : null);
-      const esc = this.escapeRegex(query);
-      const escName = this.escapeRegex(normQueryName);
-      filter = {
-        $or: [
-          { searchText: { $regex: esc, $options: 'i' } },
-          ...(escName ? [{ normName: { $regex: escName, $options: 'i' } }] : []),
-          ...(targetPhone
-            ? [
-                { normPhone: targetPhone },
-                { normPhone: { $regex: this.escapeRegex(targetPhone), $options: 'i' } },
-              ]
-            : []),
-          { pan: { $regex: esc, $options: 'i' } },
-          { city: { $regex: esc, $options: 'i' } },
-          { state: { $regex: esc, $options: 'i' } },
-          { lender: { $regex: esc, $options: 'i' } },
-        ],
-      };
-    }
-
-    const [docs, totalCount] = await Promise.all([
-      this.rowModel.find(filter).sort({ rowNum: 1 }).skip(offset).limit(limit).lean(),
-      this.rowModel.countDocuments(filter),
-    ]);
+    const { docs, totalCount } = await this.rowStore.searchGlobal({
+      query,
+      searchType,
+      limit,
+      offset,
+    });
 
     const rules = loadDiskPriorityRules();
     const matches = docs.map((d) => {
@@ -1361,19 +1311,7 @@ export class DriveDirectoryService {
   }
 
   async getFullRow(id: string) {
-    let doc: any = null;
-    const loc = parseRecordKey(id);
-    if (loc) {
-      doc = await this.rowModel
-        .findOne({
-          fileId: loc.fileId,
-          sheetName: loc.sheetName,
-          rowNum: loc.rowNum,
-        })
-        .lean();
-    } else if (Types.ObjectId.isValid(id)) {
-      doc = await this.rowModel.findById(id).lean();
-    }
+    const doc = this.rowStore.findByIdOrKey(id);
     if (!doc) {
       throw new NotFoundException('Record not found in indexed Drive Directory');
     }
@@ -1459,52 +1397,27 @@ export class DriveDirectoryService {
       .sort({ sheetIndex: 1 })
       .lean();
 
-    const filter: any = { fileId: canonicalFileId, sheetName: resolvedSheetName };
-    if (options.rowNumber !== null && options.rowNumber !== undefined && Number.isFinite(Number(options.rowNumber))) {
-      filter.rowNum = Number(options.rowNumber);
-    } else if (options.rowFrom !== null || options.rowTo !== null) {
-      const range: any = {};
-      if (options.rowFrom !== null && options.rowFrom !== undefined && Number.isFinite(Number(options.rowFrom))) {
-        range.$gte = Number(options.rowFrom);
-      }
-      if (options.rowTo !== null && options.rowTo !== undefined && Number.isFinite(Number(options.rowTo))) {
-        range.$lte = Number(options.rowTo);
-      }
-      if (Object.keys(range).length > 0) filter.rowNum = range;
-    }
-
-    if (options.search && options.search.trim()) {
-      filter.searchText = { $regex: this.escapeRegex(options.search.trim()), $options: 'i' };
-    }
-
-    if (options.columnName && options.columnValue && options.columnValue.trim()) {
-      const valEsc = this.escapeRegex(options.columnValue.trim());
-      const op = options.columnOperator || 'contains';
-      let regexExpr: any;
-      if (op === 'equals') regexExpr = { $regex: `^${valEsc}$`, $options: 'i' };
-      else if (op === 'startsWith') regexExpr = { $regex: `^${valEsc}`, $options: 'i' };
-      else if (op === 'endsWith') regexExpr = { $regex: `${valEsc}$`, $options: 'i' };
-      else if (op === 'notEquals') regexExpr = { $not: { $regex: `^${valEsc}$`, $options: 'i' } };
-      else regexExpr = { $regex: valEsc, $options: 'i' };
-
-      filter[`rawRow.${options.columnName}`] = regexExpr;
-    }
-
-    const sortDir = options.sortOrder === 'desc' ? -1 : 1;
-    const [docs, totalRows] = await Promise.all([
-      this.rowModel.find(filter).sort({ rowNum: sortDir }).skip(offset).limit(limit).lean(),
-      this.rowModel.countDocuments(filter),
-    ]);
+    const { docs, totalRows } = await this.rowStore.querySheetPreview({
+      fileId: canonicalFileId,
+      sheetName: resolvedSheetName,
+      limit,
+      offset,
+      rowNumber: options.rowNumber,
+      rowFrom: options.rowFrom,
+      rowTo: options.rowTo,
+      search: options.search,
+      columnName: options.columnName,
+      columnValue: options.columnValue,
+      columnOperator: options.columnOperator,
+      sortOrder: options.sortOrder,
+    });
 
     const phones = Array.from(
       new Set(docs.map((d) => d.normPhone).filter((p): p is string => Boolean(p && p.length >= 6))),
     );
     const crossByPhone: Record<string, any[]> = {};
     if (phones.length > 0) {
-      const crossDocs = await this.rowModel
-        .find({ normPhone: { $in: phones } })
-        .select('normPhone fileName folderPath sheetName rawRow fileId')
-        .lean();
+      const crossDocs = this.rowStore.findByPhones(phones);
       for (const cd of crossDocs) {
         if (!cd.normPhone) continue;
         (crossByPhone[cd.normPhone] ||= []).push({
@@ -1599,222 +1512,17 @@ export class DriveDirectoryService {
   }) {
     const page = Math.max(1, Number(options.page) || 1);
     const limit = Math.min(500, Math.max(10, Number(options.limit) || 60));
-    const skip = (page - 1) * limit;
     const section = options.section || 'cross';
     const countFilter = options.countFilter || 'all';
     const search = (options.search || '').trim();
 
-    const baseMatch: any = {
-      normPhone: { $type: 'string', $regex: '^\\d{10}$' },
-    };
-
-    const statsAgg = await this.rowModel.aggregate([
-      { $match: baseMatch },
-      {
-        $group: {
-          _id: '$normPhone',
-          cnt: { $sum: 1 },
-          files: { $addToSet: '$fileId' },
-          sheets: { $addToSet: '$sheetName' },
-        },
-      },
-      { $match: { cnt: { $gte: 2 } } },
-      {
-        $project: {
-          cnt: 1,
-          isCross: {
-            $or: [
-              { $gt: [{ $size: '$files' }, 1] },
-              { $gt: [{ $size: '$sheets' }, 1] },
-            ],
-          },
-        },
-      },
-      {
-        $group: {
-          _id: '$isCross',
-          total: { $sum: 1 },
-          c2: { $sum: { $cond: [{ $eq: ['$cnt', 2] }, 1, 0] } },
-          c3: { $sum: { $cond: [{ $eq: ['$cnt', 3] }, 1, 0] } },
-          c4: { $sum: { $cond: [{ $eq: ['$cnt', 4] }, 1, 0] } },
-          c5: { $sum: { $cond: [{ $eq: ['$cnt', 5] }, 1, 0] } },
-          gt5: { $sum: { $cond: [{ $gt: ['$cnt', 5] }, 1, 0] } },
-        },
-      },
-    ]);
-
-    const fullStats = {
-      cross: { total: 0, c2: 0, c3: 0, c4: 0, c5: 0, gt5: 0 },
-      within: { total: 0, c2: 0, c3: 0, c4: 0, c5: 0, gt5: 0 },
-      both: { total: 0, c2: 0, c3: 0, c4: 0, c5: 0, gt5: 0 },
-    };
-
-    for (const st of statsAgg) {
-      const target = st._id ? fullStats.cross : fullStats.within;
-      target.total = st.total || 0;
-      target.c2 = st.c2 || 0;
-      target.c3 = st.c3 || 0;
-      target.c4 = st.c4 || 0;
-      target.c5 = st.c5 || 0;
-      target.gt5 = st.gt5 || 0;
-    }
-    fullStats.both = {
-      total: fullStats.cross.total + fullStats.within.total,
-      c2: fullStats.cross.c2 + fullStats.within.c2,
-      c3: fullStats.cross.c3 + fullStats.within.c3,
-      c4: fullStats.cross.c4 + fullStats.within.c4,
-      c5: fullStats.cross.c5 + fullStats.within.c5,
-      gt5: fullStats.cross.gt5 + fullStats.within.gt5,
-    };
-
-    const matchStage: any = { ...baseMatch };
-    if (search) {
-      const digits = search.replace(/\D/g, '');
-      if (digits.length >= 4) {
-        matchStage.normPhone = { $regex: this.escapeRegex(digits) };
-      } else {
-        const esc = this.escapeRegex(search);
-        matchStage.$or = [
-          { normPhone: { $regex: esc, $options: 'i' } },
-          { normName: { $regex: esc, $options: 'i' } },
-          { customerName: { $regex: esc, $options: 'i' } },
-        ];
-      }
-    }
-
-    const countCond: any =
-      countFilter === '2'
-        ? 2
-        : countFilter === '3'
-          ? 3
-          : countFilter === '4'
-            ? 4
-            : countFilter === '5'
-              ? 5
-              : countFilter === 'gt5'
-                ? { $gt: 5 }
-                : { $gte: 2 };
-
-    const postGroupMatch: any = { cnt: countCond };
-    if (section === 'cross') postGroupMatch.isCross = true;
-    else if (section === 'within') postGroupMatch.isCross = false;
-
-    const groupsPipeline = [
-      { $match: matchStage },
-      {
-        $group: {
-          _id: '$normPhone',
-          cnt: { $sum: 1 },
-          files: { $addToSet: '$fileId' },
-          sheets: { $addToSet: '$sheetName' },
-        },
-      },
-      {
-        $addFields: {
-          isCross: {
-            $or: [
-              { $gt: [{ $size: '$files' }, 1] },
-              { $gt: [{ $size: '$sheets' }, 1] },
-            ],
-          },
-          fileCnt: { $size: '$files' },
-        },
-      },
-      { $match: postGroupMatch },
-      { $sort: { cnt: -1, fileCnt: -1, _id: 1 } },
-    ] as any[];
-
-    const [facetRes] = await this.rowModel.aggregate([
-      ...groupsPipeline,
-      {
-        $facet: {
-          total: [{ $count: 'cnt' }],
-          groups: [{ $skip: skip }, { $limit: limit }],
-        },
-      },
-    ]);
-
-    const totalGroups = facetRes?.total?.[0]?.cnt || 0;
-    const rawGroups = facetRes?.groups || [];
-    const totalPages = Math.max(1, Math.ceil(totalGroups / limit));
-
-    if (rawGroups.length === 0 && search) {
-      const clean10 = search.replace(/\D/g, '');
-      if (clean10.length === 10) {
-        const single = await this.rowModel.findOne({ normPhone: clean10 }).lean();
-        if (single) {
-          return {
-            duplicateGroups: [],
-            totalGroups: 0,
-            page,
-            limit,
-            totalPages: 1,
-            offset: skip,
-            searchQuery: search,
-            section,
-            countFilter,
-            stats: fullStats,
-            exactSingleOccurrence: true,
-            singleOccurrenceRecord: {
-              id: single._id.toString(),
-              customerName: single.customerName || '',
-              phone: single.phoneRaw || clean10,
-              fileName: single.fileName,
-              sheetName: single.sheetName,
-              rowNum: single.rowNum,
-              folderPath: single.folderPath || 'Root',
-            },
-          };
-        }
-      }
-    }
-
-    const keys = rawGroups.map((g: any) => g._id);
-    const detailsDocs = keys.length
-      ? await this.rowModel
-          .find({ normPhone: { $in: keys } })
-          .select('normPhone customerName phoneRaw fileName sheetName rowNum folderPath')
-          .sort({ fileName: 1, sheetName: 1, rowNum: 1 })
-          .lean()
-      : [];
-
-    const byKey: Record<string, any[]> = {};
-    for (const d of detailsDocs) {
-      const arr = (byKey[d.normPhone!] ||= []);
-      if (arr.length < 50) {
-        arr.push({
-          id: d._id.toString(),
-          customerName: d.customerName || '',
-          phone: d.phoneRaw || d.normPhone,
-          fileName: d.fileName,
-          sheetName: d.sheetName,
-          rowNum: d.rowNum,
-          folderPath: d.folderPath || 'Root',
-        });
-      }
-    }
-
-    const duplicateGroups = rawGroups.map((g: any) => ({
-      key: g._id,
-      count: g.cnt,
-      distinctFilesCount: g.fileCnt || 1,
-      records: byKey[g._id] || [],
-    }));
-
-    return {
-      duplicateGroups,
-      totalGroups,
+    return this.rowStore.queryDuplicates({
       page,
       limit,
-      totalPages,
-      offset: skip,
-      searchQuery: search,
       section,
       countFilter,
-      stats: fullStats,
-      exactSingleOccurrence: false,
-      singleOccurrenceRecord: null,
-    };
+      search,
+    });
   }
 
   async batchPhoneLookup(
@@ -1841,10 +1549,14 @@ export class DriveDirectoryService {
 
     for (let i = 0; i < uniquePhones.length; i += CHUNK) {
       const slice = uniquePhones.slice(i, i + CHUNK);
-      const docs = await this.rowModel
-        .find({ normPhone: { $in: slice } })
-        .sort({ normPhone: 1, fileName: 1, sheetName: 1, rowNum: 1 })
-        .lean();
+      const docs = this.rowStore.findByPhones(slice);
+      docs.sort(
+        (a, b) =>
+          (a.normPhone || '').localeCompare(b.normPhone || '') ||
+          a.fileName.localeCompare(b.fileName) ||
+          a.sheetName.localeCompare(b.sheetName) ||
+          a.rowNum - b.rowNum,
+      );
 
       for (const d of docs) {
         if (!d.normPhone) continue;
@@ -1855,7 +1567,7 @@ export class DriveDirectoryService {
           d.folderPath || '',
         );
         (recordsByPhone[d.normPhone] ||= []).push({
-          id: d._id.toString(),
+          id: d._id,
           customerName: d.customerName || '',
           phone: d.phoneRaw || '',
           fileName: d.fileName,
