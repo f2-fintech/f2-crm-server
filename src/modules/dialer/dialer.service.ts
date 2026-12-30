@@ -87,6 +87,7 @@ export interface PerformanceSheetRow {
 @Injectable()
 export class DialerService {
   private readonly logger = new Logger(DialerService.name);
+  private cdrFollowUpCache: { ts: number; data: CallLogItem[] } | null = null;
 
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
@@ -304,6 +305,82 @@ export class DialerService {
   }
 
   /**
+   * Non-blocking cached fetch of recent Dialer CDR call logs that represent Follow-up / Callback tasks.
+   * Never throws if dialer IP/tunnel is offline or timed out.
+   */
+  async fetchFollowUpLogsSafe(daysBack = 7): Promise<CallLogItem[]> {
+    const now = Date.now();
+    if (this.cdrFollowUpCache && now - this.cdrFollowUpCache.ts < 45000) {
+      return this.cdrFollowUpCache.data;
+    }
+
+    try {
+      const end = new Date();
+      const start = new Date(end.getTime() - daysBack * 24 * 60 * 60 * 1000);
+      const fmt = (d: Date) => d.toISOString().split('T')[0];
+
+      const payload = {
+        process_id: this.getProcessId(),
+        report_type: '',
+        campaigns: '',
+        agent: '',
+        from_date: `${fmt(start)} 00:00:00`,
+        from_date_to: `${fmt(end)} 23:59:59`,
+        phone_number: '',
+        limit: 500,
+      };
+
+      const res = await this.fetchWithTimeout(
+        this.getApiUrl(),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: this.getAuthToken(),
+            'Bypass-Tunnel-Reminder': 'true',
+          },
+          body: JSON.stringify(payload),
+        },
+        4000,
+      );
+
+      if (!res.ok) {
+        return this.cdrFollowUpCache?.data || [];
+      }
+
+      const json = await res.json();
+      const rawLogs: CallLogItem[] = Array.isArray(json?.result?.allCallLog)
+        ? json.result.allCallLog
+        : [];
+
+      const followUpPattern =
+        /follow[\s_-]*up|call[\s_-]*back|callback|interested|docs[\s_-]*pending/i;
+      const negativePattern = /not[\s_-]*interested|not[\s_-]*eligible/i;
+
+      const filtered = rawLogs.filter((log) => {
+        const ct = String(log.CallType || '').trim().toLowerCase();
+        if (ct === 'system dispose' || ct === 'system disposition') return false;
+
+        const disp = String(log.disposition || '').trim();
+        const sub = String(log.sub_disposition || '').trim();
+        const cb = String(log.callback_time || '').trim();
+        const combined = `${disp} ${sub}`.trim();
+        if (negativePattern.test(combined)) return false;
+
+        return Boolean(
+          (cb && cb !== '--' && cb !== '0000-00-00 00:00:00') ||
+            followUpPattern.test(combined),
+        );
+      });
+
+      this.cdrFollowUpCache = { ts: now, data: filtered };
+      return filtered;
+    } catch {
+      return this.cdrFollowUpCache?.data || [];
+    }
+  }
+
+  /**
    * Determine allowed dialer agent identifiers for the logged-in user based on role & team hierarchy
    */
   private async getAllowedAgentIdentifiers(
@@ -325,8 +402,8 @@ export class DialerService {
 
     const role = (user.role || '').toUpperCase();
 
-    // Super Admin and Admin have unrestricted company-wide access to all logs
-    if (role === 'SUPER_ADMIN' || role === 'ADMIN') {
+    // Super Admin, Admin, and Sub Admin have unrestricted company-wide access to all logs
+    if (role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'SUB_ADMIN') {
       return { isUnrestricted: true, identifiers: new Set(), teamMembers: [] };
     }
 

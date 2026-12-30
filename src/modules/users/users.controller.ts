@@ -58,6 +58,15 @@ export class UsersController {
   }
 
   /**
+   * Unlock User (Remove 24-hour login cooldown) — Admin Check Only
+   */
+  @Roles('SUPER_ADMIN', 'ADMIN')
+  @Patch(':id/unlock')
+  async unlockUser(@Param('id') id: string) {
+    return await this.usersService.unlockUser(id);
+  }
+
+  /**
    * Delete User
    */
   @Roles('SUPER_ADMIN', 'ADMIN')

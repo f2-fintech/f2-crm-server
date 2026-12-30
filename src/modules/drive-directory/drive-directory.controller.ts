@@ -18,6 +18,7 @@ import type { Response } from 'express';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { DriveDirectoryService } from './drive-directory.service';
+import { DisbursementMappingService } from './disbursement-mapping.service';
 
 const MIME_XLSX =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -25,10 +26,13 @@ const MIME_XLSX =
 @ApiTags('Drive Directory')
 @ApiBearerAuth()
 @UseGuards(AuthGuard('jwt'), RolesGuard)
-@Roles('SUPER_ADMIN', 'ADMIN')
+@Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
 @Controller('drive-directory')
 export class DriveDirectoryController {
-  constructor(private readonly directoryService: DriveDirectoryService) {}
+  constructor(
+    private readonly directoryService: DriveDirectoryService,
+    private readonly disbursementMappingService: DisbursementMappingService,
+  ) {}
 
   @Get('status')
   getStatus() {
@@ -281,8 +285,39 @@ export class DriveDirectoryController {
     return this.directoryService.resetPriorityRules();
   }
 
+  @Get('priority-rules/sync')
+  syncPriorityRulesGetPlaceholder() {
+    return this.directoryService.syncPriorityRules();
+  }
+
   @Post('priority-rules/sync')
   syncPriorityRules() {
     return this.directoryService.syncPriorityRules();
+  }
+
+  @Get('disbursement-mapping')
+  getDisbursementMapping(
+    @Query('search') search?: string,
+    @Query('filter') filter?: string,
+  ) {
+    return this.disbursementMappingService.getMapping({ search, filter });
+  }
+
+  @Get('disbursement-mapping/export')
+  async exportDisbursementMapping(
+    @Res() res: Response,
+    @Query('search') search?: string,
+    @Query('filter') filter?: string,
+  ) {
+    const buf = await this.disbursementMappingService.exportMappingXlsx({
+      search,
+      filter,
+    });
+    res.setHeader('Content-Type', MIME_XLSX);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="F2_Drive_Disbursement_Mapping.xlsx"`,
+    );
+    res.send(buf);
   }
 }

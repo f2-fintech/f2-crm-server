@@ -7,8 +7,12 @@ import {
   Patch,
   Post,
   Query,
+  UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { AuthGuard } from '@nestjs/passport';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { RolesGuard } from '../../common/guards/roles.guard';
 
 import { CustomersService } from './customers.service';
 import { CreateCustomerDto } from './dto/create-customer.dto';
@@ -16,6 +20,8 @@ import { UpdateCustomerDto } from './dto/update-customer.dto';
 import { CustomerQueryDto } from './dto/customer-query.dto';
 
 @ApiTags('Customers')
+@ApiBearerAuth()
+@UseGuards(AuthGuard('jwt'), RolesGuard)
 @Controller('customers')
 export class CustomersController {
   constructor(private readonly customersService: CustomersService) {}
@@ -85,6 +91,7 @@ export class CustomersController {
   }
 
   @Delete(':id')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   @ApiOperation({
     summary: 'Delete Customer',
   })
@@ -97,11 +104,13 @@ export class CustomersController {
   }
 
   @Patch(':id/restore')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   restoreCustomer(@Param('id') id: string) {
     return this.customersService.restoreCustomer(id);
   }
 
   @Delete(':id/permanent')
+  @Roles('SUPER_ADMIN', 'ADMIN')
   permanentDelete(@Param('id') id: string) {
     return this.customersService.permanentDelete(id);
   }

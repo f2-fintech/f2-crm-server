@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { InjectModel } from '@nestjs/mongoose';
@@ -30,52 +31,49 @@ export class AuthService {
   ) {}
 
   /**
-   * Register / Signup with Role
+   * Register / Signup — Disabled for public security (Admin creates users via /users)
    */
-  async register(dto: CreateAuthDto) {
-    const email = dto.email.toLowerCase();
-    const exists = await this.userModel.findOne({ email });
-    if (exists) {
-      throw new ConflictException('User with this email already exists');
+  async register(_dto: CreateAuthDto) {
+    throw new ForbiddenException(
+      'Public self-registration is disabled. Contact your F2 CRM Administrator to create an account.',
+    );
+  }
+
+  private readonly MAX_LOGIN_ATTEMPTS = 5;
+  private readonly LOCK_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+  private formatRemainingCooldown(lockedUntil?: Date | string | null): string {
+    if (!lockedUntil) return '24 hours';
+    const diffMs = new Date(lockedUntil).getTime() - Date.now();
+    if (diffMs <= 0) return '0 min';
+    const totalMinutes = Math.ceil(diffMs / 60000);
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    if (hours > 0 && mins > 0) return `${hours} hr ${mins} min`;
+    if (hours > 0) return `${hours} hr`;
+    return `${mins} min`;
+  }
+
+  private async checkAndClearLockout(user: any): Promise<void> {
+    if (!user?.isLocked) return;
+
+    const lockedUntil = user.lockedUntil ? new Date(user.lockedUntil) : null;
+    if (lockedUntil && lockedUntil.getTime() <= Date.now()) {
+      await this.userModel.updateOne(
+        { _id: user._id },
+        { $set: { isLocked: false, lockedUntil: null, loginAttempts: 0 } },
+      );
+      user.isLocked = false;
+      user.lockedUntil = null;
+      user.loginAttempts = 0;
+      return;
     }
 
-    const hashedPassword = await bcrypt.hash(dto.password, 10);
-    const role = (dto.role || RoleEnum.EMPLOYEE).toUpperCase();
-    const employeeId =
-      dto.employeeId?.toUpperCase() ||
-      `EMP${Math.floor(100000 + Math.random() * 900000)}`;
-
-    const user = await this.userModel.create({
-      firstName: dto.firstName,
-      lastName: dto.lastName,
-      email,
-      password: hashedPassword,
-      role,
-      employeeId,
-      phone: dto.phone,
-    });
-
-    const token = await this.jwtService.signAsync({
-      sub: user._id,
-      email: user.email,
-      role: user.role,
-      employeeId: user.employeeId,
-    });
-
-    await this.sessionModel.create({
-      userId: user._id,
-      token,
-      isActive: true,
-    });
-
-    const userObj: any = user.toObject();
-    delete userObj.password;
-
-    return {
-      message: 'Registration successful',
-      token,
-      user: userObj,
-    };
+    const remaining = this.formatRemainingCooldown(lockedUntil);
+    console.warn(`[LOGIN FAILED] Account locked for: "${user.email}" (${remaining} remaining)`);
+    throw new UnauthorizedException(
+      `Account locked for 24 hours due to multiple failed attempts. Remaining cooldown: ${remaining}. Contact Admin to unlock.`,
+    );
   }
 
   /**
@@ -97,12 +95,37 @@ export class AuthService {
       throw new UnauthorizedException('Account disabled');
     }
 
+    await this.checkAndClearLockout(user);
+
     const matched = await bcrypt.compare(dto.password, user.password);
     if (!matched) {
-      console.warn(
-        `[LOGIN FAILED] Password mismatch for: "${normalizedEmail}" (attempted: "${dto.password}")`,
+      const nextAttempts = Number((user as any).loginAttempts || 0) + 1;
+      const remainingAttempts = Math.max(
+        0,
+        this.MAX_LOGIN_ATTEMPTS - nextAttempts,
       );
-      throw new UnauthorizedException('Invalid credentials');
+      const shouldLock = nextAttempts >= this.MAX_LOGIN_ATTEMPTS;
+      const lockedUntil = shouldLock
+        ? new Date(Date.now() + this.LOCK_COOLDOWN_MS)
+        : null;
+
+      await this.userModel.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            loginAttempts: nextAttempts,
+            ...(shouldLock ? { isLocked: true, lockedUntil } : {}),
+          },
+        },
+      );
+      console.warn(
+        `[LOGIN FAILED] Invalid credentials for: "${normalizedEmail}" (attempt ${nextAttempts}/${this.MAX_LOGIN_ATTEMPTS}${shouldLock ? ' - LOCKED 24H' : `, ${remainingAttempts} left`})`,
+      );
+      throw new UnauthorizedException(
+        shouldLock
+          ? 'Account locked for 24 hours after 5 failed attempts. Contact Admin to remove cooldown.'
+          : `Invalid password. ${remainingAttempts} ${remainingAttempts === 1 ? 'attempt' : 'attempts'} remaining before 24-hour lockout.`,
+      );
     }
 
     const token = await this.jwtService.signAsync({
@@ -114,7 +137,14 @@ export class AuthService {
 
     await this.userModel.updateOne(
       { _id: user._id },
-      { $set: { lastLogin: new Date() } },
+      {
+        $set: {
+          lastLogin: new Date(),
+          loginAttempts: 0,
+          isLocked: false,
+          lockedUntil: null,
+        },
+      },
     );
 
     await this.sessionModel.create({
@@ -157,6 +187,8 @@ export class AuthService {
         throw new UnauthorizedException('Account disabled');
       }
 
+      await this.checkAndClearLockout(user);
+
       const token = await this.jwtService.signAsync({
         sub: user._id,
         email: user.email,
@@ -193,24 +225,21 @@ export class AuthService {
   }
 
   /**
-   * Forgot Password
+   * Forgot Password — never expose resetToken in public HTTP response
    */
   async forgotPassword(dto: ForgotPasswordDto) {
-    const user = await this.userModel.findOne({
-      email: dto.email.toLowerCase(),
-    });
-    if (!user) {
-      throw new NotFoundException('User not found');
+    const email = (dto.email || '').trim().toLowerCase();
+    const user = await this.userModel.findOne({ email });
+    if (user && user.isActive) {
+      await this.jwtService.signAsync(
+        { sub: user._id, email: user.email, purpose: 'password_reset' },
+        { expiresIn: '15m' },
+      );
     }
 
-    const resetToken = await this.jwtService.signAsync(
-      { sub: user._id, email: user.email },
-      { expiresIn: '15m' },
-    );
-
     return {
-      message: 'Password reset token generated',
-      resetToken,
+      message:
+        'If an active account exists with that email, password reset instructions will be handled by your administrator.',
     };
   }
 
@@ -223,13 +252,24 @@ export class AuthService {
     }
 
     const payload = await this.jwtService.verifyAsync(dto.token);
+    if (payload?.purpose !== 'password_reset') {
+      throw new UnauthorizedException('Invalid password reset token');
+    }
     const user = await this.userModel.findById(payload.sub);
     if (!user) {
       throw new NotFoundException('User not found');
     }
 
     user.password = await bcrypt.hash(dto.newPassword, 10);
+    (user as any).loginAttempts = 0;
+    (user as any).isLocked = false;
+    (user as any).lockedUntil = null;
     await user.save();
+
+    await this.sessionModel.updateMany(
+      { userId: user._id },
+      { $set: { isActive: false } },
+    );
 
     return { message: 'Password reset successful' };
   }
@@ -320,6 +360,26 @@ export class AuthService {
     user.password = await bcrypt.hash(dto.newPassword, 10);
     await user.save();
 
+    await this.sessionModel.updateMany(
+      { userId: user._id },
+      { $set: { isActive: false } },
+    );
+
     return { message: 'Password changed successfully' };
+  }
+
+  async logout(token?: string, userId?: string) {
+    if (token) {
+      await this.sessionModel.updateMany(
+        { token },
+        { $set: { isActive: false } },
+      );
+    } else if (userId) {
+      await this.sessionModel.updateMany(
+        { userId },
+        { $set: { isActive: false } },
+      );
+    }
+    return { success: true, message: 'Logged out safely' };
   }
 }

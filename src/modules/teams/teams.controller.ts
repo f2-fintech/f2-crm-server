@@ -7,9 +7,13 @@ import {
   Patch,
   Post,
   Query,
+  UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { AuthGuard } from '@nestjs/passport';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { IsString, IsArray, IsOptional, IsObject } from 'class-validator';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { RolesGuard } from '../../common/guards/roles.guard';
 
 import { TeamsService } from './teams.service';
 import { CreateTeamDto } from './dto/create-team.dto';
@@ -34,11 +38,14 @@ export class SyncMembersDto {
 }
 
 @ApiTags('Teams')
+@ApiBearerAuth()
+@UseGuards(AuthGuard('jwt'), RolesGuard)
 @Controller('teams')
 export class TeamsController {
   constructor(private readonly teamsService: TeamsService) {}
 
   @Post()
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Create Team' })
   @ApiResponse({
     status: 201,
@@ -67,21 +74,25 @@ export class TeamsController {
   }
 
   @Post(':id/members')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   addMember(@Param('id') id: string, @Body() addMemberDto: AddMemberDto) {
     return this.teamsService.addMember(id, addMemberDto);
   }
 
   @Post(':id/members/sync')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   syncMembers(@Param('id') id: string, @Body() syncDto: SyncMembersDto) {
     return this.teamsService.syncMembers(id, syncDto as any);
   }
 
   @Patch(':id')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   update(@Param('id') id: string, @Body() updateTeamDto: UpdateTeamDto) {
     return this.teamsService.update(id, updateTeamDto);
   }
 
   @Delete(':id')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
   remove(@Param('id') id: string) {
     return this.teamsService.remove(id);
   }

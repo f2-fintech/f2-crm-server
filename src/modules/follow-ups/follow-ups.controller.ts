@@ -7,9 +7,12 @@ import {
   Patch,
   Post,
   Query,
+  Req,
+  UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 
+import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guard';
 import { FollowUpsService } from './follow-ups.service';
 import { CreateFollowUpDto } from './dto/create-follow-up.dto';
 import { UpdateFollowUpDto } from './dto/update-follow-up.dto';
@@ -17,6 +20,8 @@ import { FollowUpQueryDto } from './dto/follow-up-query.dto';
 import { FollowUpStatus } from './schemas/follow-up.schema';
 
 @ApiTags('Follow Ups')
+@ApiBearerAuth()
+@UseGuards(OptionalJwtAuthGuard)
 @Controller('follow-ups')
 export class FollowUpsController {
   constructor(private readonly followUpsService: FollowUpsService) {}
@@ -29,48 +34,48 @@ export class FollowUpsController {
     status: 201,
     description: 'Follow Up created successfully.',
   })
-  create(@Body() createFollowUpDto: CreateFollowUpDto) {
-    return this.followUpsService.create(createFollowUpDto);
+  create(@Body() createFollowUpDto: CreateFollowUpDto, @Req() req: any) {
+    return this.followUpsService.create(createFollowUpDto, req?.user);
   }
 
   @Get()
   @ApiOperation({
     summary: 'Get All Follow Ups',
   })
-  findAll(@Query() query: FollowUpQueryDto) {
-    return this.followUpsService.findAll(query);
+  findAll(@Query() query: FollowUpQueryDto, @Req() req: any) {
+    return this.followUpsService.findAll(query, req?.user);
   }
 
   @Get('dashboard/stats')
   @ApiOperation({
     summary: 'Follow Up Dashboard Statistics',
   })
-  getDashboardStats() {
-    return this.followUpsService.getDashboardStats();
+  getDashboardStats(@Req() req: any) {
+    return this.followUpsService.getDashboardStats(req?.user);
   }
 
   @Get('today')
   @ApiOperation({
     summary: "Today's Follow Ups",
   })
-  getTodayFollowUps() {
-    return this.followUpsService.getTodayFollowUps();
+  getTodayFollowUps(@Req() req: any) {
+    return this.followUpsService.getTodayFollowUps(req?.user);
   }
 
   @Get('upcoming')
   @ApiOperation({
     summary: 'Upcoming Follow Ups',
   })
-  getUpcomingFollowUps() {
-    return this.followUpsService.getUpcomingFollowUps();
+  getUpcomingFollowUps(@Req() req: any) {
+    return this.followUpsService.getUpcomingFollowUps(req?.user);
   }
 
   @Get('overdue')
   @ApiOperation({
     summary: 'Overdue Follow Ups',
   })
-  getOverdueFollowUps() {
-    return this.followUpsService.getOverdueFollowUps();
+  getOverdueFollowUps(@Req() req: any) {
+    return this.followUpsService.getOverdueFollowUps(req?.user);
   }
 
   @Get(':id')

@@ -1,10 +1,12 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
 import {
   IsEnum,
+  IsInt,
   IsMongoId,
-  IsNumberString,
   IsOptional,
   IsString,
+  Min,
 } from 'class-validator';
 import { FollowUpPriority, FollowUpStatus } from '../schemas/follow-up.schema';
 
@@ -13,15 +15,19 @@ export class FollowUpQueryDto {
     default: 1,
   })
   @IsOptional()
-  @IsNumberString()
+  @Transform(({ value }) => (value !== undefined && value !== '' ? Number(value) : 1))
+  @IsInt()
+  @Min(1)
   page?: number = 1;
 
   @ApiPropertyOptional({
-    default: 10,
+    default: 100,
   })
   @IsOptional()
-  @IsNumberString()
-  limit?: number = 10;
+  @Transform(({ value }) => (value !== undefined && value !== '' ? Number(value) : 100))
+  @IsInt()
+  @Min(1)
+  limit?: number = 100;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -65,4 +71,11 @@ export class FollowUpQueryDto {
   @IsOptional()
   @IsString()
   sortOrder?: 'asc' | 'desc' = 'asc';
+
+  @ApiPropertyOptional({
+    description: 'Source filter: ALL, CRM, NOTION, POWER_DIALER, DIALER_CDR',
+  })
+  @IsOptional()
+  @IsString()
+  source?: string;
 }

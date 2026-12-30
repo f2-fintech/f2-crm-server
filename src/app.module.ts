@@ -1,7 +1,8 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 
 import { AppController } from './app.controller';
@@ -32,6 +33,9 @@ import { AiSummaryModule } from './modules/ai-summary/ai-summary.module';
 import { DriveAllocationModule } from './modules/drive-allocation/drive-allocation.module';
 import { DialerModule } from './modules/dialer/dialer.module';
 import { DriveDirectoryModule } from './modules/drive-directory/drive-directory.module';
+import { FollowUpsModule } from './modules/follow-ups/follow-ups.module';
+import { WhatsappModule } from './modules/whatsapp/whatsapp.module';
+import { WebhooksModule } from './modules/webhooks/webhooks.module';
 
 @Module({
   imports: [
@@ -44,7 +48,7 @@ import { DriveDirectoryModule } from './modules/drive-directory/drive-directory.
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
-        limit: 100,
+        limit: 600,
       },
     ]),
 
@@ -82,8 +86,17 @@ import { DriveDirectoryModule } from './modules/drive-directory/drive-directory.
     DriveAllocationModule,
     DialerModule,
     DriveDirectoryModule,
+    FollowUpsModule,
+    WhatsappModule,
+    WebhooksModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [
+    AppService,
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+  ],
 })
 export class AppModule {}

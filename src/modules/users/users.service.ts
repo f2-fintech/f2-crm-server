@@ -266,6 +266,35 @@ export class UsersService {
   }
 
   /**
+   * Unlock User (Clear 24-hour cooldown after Admin verification)
+   */
+  async unlockUser(id: string): Promise<User> {
+    const updatedUser = await this.userModel
+      .findByIdAndUpdate(
+        id,
+        {
+          $set: {
+            isLocked: false,
+            lockedUntil: null,
+            loginAttempts: 0,
+          },
+        },
+        { new: true },
+      )
+      .select('-password -refreshToken')
+      .populate('roleId')
+      .populate('branchId')
+      .populate('departmentId')
+      .populate('teamId');
+
+    if (!updatedUser) {
+      throw new NotFoundException('User not found');
+    }
+
+    return updatedUser;
+  }
+
+  /**
    * Delete User
    */
   async remove(id: string): Promise<{ message: string }> {

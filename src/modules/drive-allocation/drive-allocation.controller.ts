@@ -29,7 +29,7 @@ export class DriveAllocationController {
     private readonly driveAllocationService: DriveAllocationService,
   ) {}
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get list of discovered Google Drive files' })
   @Get('files')
   async getFiles() {
@@ -43,35 +43,35 @@ export class DriveAllocationController {
     return await this.driveAllocationService.scanDriveFolder(body?.folderUrl);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Sync and ingest spreadsheet rows for a file' })
   @Post('sync/:fileId')
   async syncFile(@Param('fileId') fileId: string) {
     return await this.driveAllocationService.syncFileRecords(fileId);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get Managers and their reporting Employees' })
   @Get('hierarchy')
   async getHierarchy() {
     return await this.driveAllocationService.getManagerHierarchy();
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get Notion sheets/files assigned to an Employee' })
   @Get('employee-sheets/:employeeId')
   async getEmployeeSheets(@Param('employeeId') employeeId: string) {
     return await this.driveAllocationService.getEmployeeSheets(employeeId);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get dynamic filter options (Cities, States, Years, Amount range) for a file' })
   @Get('filter-options/:fileId')
   async getFilterOptions(@Param('fileId') fileId: string) {
     return await this.driveAllocationService.getFileFilterOptions(fileId);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Search unique values for a column directly from backend' })
   @Get('column-values/:fileId')
   async searchColumnValues(
@@ -88,7 +88,7 @@ export class DriveAllocationController {
     );
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get Available unallocated records for a file' })
   @Get('available/:fileId')
   async getAvailableRecords(
@@ -126,7 +126,7 @@ export class DriveAllocationController {
     });
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get Allocated records with filters' })
   @Get('allocated')
   async getAllocatedRecords(
@@ -147,7 +147,7 @@ export class DriveAllocationController {
     });
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({
     summary: 'Preview records to be allocated with balanced state distribution',
   })
@@ -156,7 +156,7 @@ export class DriveAllocationController {
     return await this.driveAllocationService.previewRecords(dto);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
   @ApiOperation({
     summary: 'Allocate data records to selected Manager and Employee',
   })
@@ -165,21 +165,21 @@ export class DriveAllocationController {
     return await this.driveAllocationService.allocateRecords(dto, req.user);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
   @ApiOperation({ summary: 'Return allocated records back to source file' })
   @Post('return')
   async returnToFile(@Body() dto: ReturnRecordsDto, @Req() req: any) {
     return await this.driveAllocationService.returnRecordsToFile(dto, req.user);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
   @ApiOperation({ summary: 'Reassign allocated records to another employee' })
   @Post('reassign')
   async reassign(@Body() dto: ReassignRecordsDto, @Req() req: any) {
     return await this.driveAllocationService.reassignRecords(dto, req.user);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get permanent Allocation Audit History logs' })
   @Get('history')
   async getHistory(
@@ -206,7 +206,7 @@ export class DriveAllocationController {
     });
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER')
   @ApiOperation({ summary: 'Get overall drive allocation statistics' })
   @Get('stats')
   async getStats() {

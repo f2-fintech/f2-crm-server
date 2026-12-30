@@ -913,4 +913,810 @@ export class DashboardService {
     this.setInCache(cacheKey, result);
     return result;
   }
+
+  private parseExecutiveBoundary(raw?: string, endOfDay = false): Date | null {
+    if (!raw || !raw.trim()) return null;
+    const str = raw.trim();
+    const ymd = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (ymd) {
+      const suffix = endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30';
+      const d = new Date(`${ymd[1]}-${ymd[2]}-${ymd[3]}${suffix}`);
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const d = new Date(str);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  async getExecutiveAnalytics(
+    user: any,
+    opts?: number | {
+      months?: number;
+      fromDate?: string;
+      toDate?: string;
+      teamId?: string;
+      source?: string;
+    },
+  ) {
+    const role = (user?.role || '').toString().toUpperCase();
+    const currentUserId = (user?._id || user?.id || '').toString();
+    const options = typeof opts === 'number' ? { months: opts } : opts || {};
+
+    const rawMonths = options.months !== undefined && !Number.isNaN(options.months) ? Number(options.months) : 6;
+    const isAllTime = rawMonths === 0 && !options.fromDate && !options.toDate;
+    const months = isAllTime ? 12 : Math.min(Math.max(rawMonths || 6, 1), 12);
+    const sourceFilter = String(options.source || 'ALL').toUpperCase(); // ALL | CRM | NOTION
+    const teamFilterId = options.teamId && options.teamId !== 'ALL' ? String(options.teamId).trim() : '';
+
+    const parsedFrom = this.parseExecutiveBoundary(options.fromDate, false);
+    const parsedTo = this.parseExecutiveBoundary(options.toDate, true);
+
+    const cacheKey = `executive_analytics_${role}_${currentUserId || 'anon'}_${rawMonths}_${options.fromDate || ''}_${options.toDate || ''}_${teamFilterId}_${sourceFilter}`;
+    const cached = this.getFromCache(cacheKey);
+    if (cached) return cached;
+
+    const isGlobalAdmin = role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'SUB_ADMIN';
+
+    const [allUsers, allTeams] = await Promise.all([
+      this.userModel
+        .find()
+        .select('_id firstName lastName role teamId reportsTo isActive')
+        .lean()
+        .exec(),
+      this.teamModel
+        .find({ isActive: true })
+        .select('_id name managerId members')
+        .lean()
+        .exec(),
+    ]);
+
+    const userById = new Map<string, any>();
+    const childrenMap = new Map<string, string[]>();
+    allUsers.forEach((u: any) => {
+      const uid = u._id.toString();
+      userById.set(uid, u);
+      if (u.reportsTo) {
+        const mgr = u.reportsTo.toString();
+        const arr = childrenMap.get(mgr) || [];
+        arr.push(uid);
+        childrenMap.set(mgr, arr);
+      }
+    });
+
+    // Build user -> team lookup and team metadata
+    const userTeamMap = new Map<string, string>();
+    const teamMembersMap = new Map<string, Set<string>>();
+    const teamMetaMap = new Map<string, {
+      teamId: string;
+      teamName: string;
+      managerName: string;
+      membersCount: number;
+    }>();
+
+    allTeams.forEach((t: any) => {
+      const tid = t._id.toString();
+      const mgr = t.managerId ? userById.get(t.managerId.toString()) : null;
+      const memberSet = new Set<string>();
+      if (Array.isArray(t.members)) {
+        t.members.forEach((m: any) => {
+          if (m) {
+            const mid = m.toString();
+            memberSet.add(mid);
+            userTeamMap.set(mid, tid);
+          }
+        });
+      }
+      if (t.managerId) {
+        const mid = t.managerId.toString();
+        memberSet.add(mid);
+        if (!userTeamMap.has(mid)) userTeamMap.set(mid, tid);
+      }
+      teamMembersMap.set(tid, memberSet);
+      teamMetaMap.set(tid, {
+        teamId: tid,
+        teamName: t.name || 'Unnamed Team',
+        managerName: mgr ? `${mgr.firstName || ''} ${mgr.lastName || ''}`.trim() : 'Unassigned',
+        membersCount: memberSet.size,
+      });
+    });
+
+    allUsers.forEach((u: any) => {
+      const uid = u._id.toString();
+      const tid = u.teamId ? u.teamId.toString() : '';
+      if (tid) {
+        if (!userTeamMap.has(uid)) userTeamMap.set(uid, tid);
+        const set = teamMembersMap.get(tid);
+        if (set && !set.has(uid)) {
+          set.add(uid);
+          const meta = teamMetaMap.get(tid);
+          if (meta) meta.membersCount = set.size;
+        }
+      }
+    });
+
+    // Downward hierarchy BFS for non-admin roles
+    let allowedUserIds: Set<string> | null = null;
+    if (!isGlobalAdmin && currentUserId) {
+      allowedUserIds = new Set<string>([currentUserId]);
+      const queue = [currentUserId];
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        for (const childId of childrenMap.get(curr) || []) {
+          if (!allowedUserIds.has(childId)) {
+            allowedUserIds.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+      // If Manager owns a team, include its members
+      allTeams.forEach((t: any) => {
+        if (t.managerId && t.managerId.toString() === currentUserId) {
+          (t.members || []).forEach((m: any) => {
+            if (m) allowedUserIds!.add(m.toString());
+          });
+        }
+      });
+    }
+
+    // Apply optional Team filter within allowed scope
+    let effectiveUserIds: Set<string> | null = allowedUserIds;
+    if (teamFilterId) {
+      const selectedTeamMembers =
+        teamFilterId === 'UNASSIGNED'
+          ? new Set(
+              allUsers
+                .filter((u: any) => !userTeamMap.has(u._id.toString()))
+                .map((u: any) => u._id.toString()),
+            )
+          : teamMembersMap.get(teamFilterId) || new Set<string>();
+
+      if (effectiveUserIds) {
+        effectiveUserIds = new Set(
+          Array.from(effectiveUserIds).filter((id) => selectedTeamMembers.has(id)),
+        );
+      } else {
+        effectiveUserIds = new Set(selectedTeamMembers);
+      }
+    }
+
+    const effectiveObjIds = effectiveUserIds
+      ? Array.from(effectiveUserIds)
+          .filter((id) => Types.ObjectId.isValid(id))
+          .map((id) => new Types.ObjectId(id))
+      : null;
+    const effectiveMixedIds = effectiveUserIds
+      ? [
+          ...(effectiveObjIds || []),
+          ...Array.from(effectiveUserIds),
+        ]
+      : null;
+
+    // Resolve exact IST (+05:30) date window regardless of EC2 UTC clock
+    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+    const getIstParts = (d: Date) => {
+      const ist = new Date(d.getTime() + IST_OFFSET_MS);
+      return {
+        year: ist.getUTCFullYear(),
+        month: ist.getUTCMonth(),
+        ymKey: `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}`,
+        ymd: `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}-${String(ist.getUTCDate()).padStart(2, '0')}`,
+      };
+    };
+
+    const now = new Date();
+    const nowIst = getIstParts(now);
+
+    let safeFrom = parsedFrom;
+    let safeTo = parsedTo;
+    if (safeFrom && safeTo && safeFrom > safeTo) {
+      safeFrom = this.parseExecutiveBoundary(options.toDate, false);
+      safeTo = this.parseExecutiveBoundary(options.fromDate, true);
+    }
+
+    const rangeEnd = safeTo || now;
+    const endIst = getIstParts(rangeEnd);
+
+    let rangeStart: Date | null = null;
+    if (safeFrom) {
+      rangeStart = safeFrom;
+    } else if (!isAllTime) {
+      const startIdx = nowIst.year * 12 + nowIst.month - (months - 1);
+      const startYear = Math.floor(startIdx / 12);
+      const startMonth = ((startIdx % 12) + 12) % 12;
+      rangeStart = new Date(
+        `${startYear}-${String(startMonth + 1).padStart(2, '0')}-01T00:00:00.000+05:30`,
+      );
+    }
+
+    const currentYear = endIst.year;
+
+    // Prepare chronological month buckets between rangeStart (or last N months) and rangeEnd
+    const monthBuckets: Array<{
+      monthKey: string;
+      label: string;
+      allocated: number;
+      processed: number;
+      positive: number;
+      negative: number;
+      converted: number;
+      disbursedCount: number;
+      disbursedAmount: number;
+    }> = [];
+    const monthBucketMap = new Map<string, (typeof monthBuckets)[0]>();
+
+    const startAnchorIst = rangeStart
+      ? getIstParts(rangeStart)
+      : (() => {
+          const idx = endIst.year * 12 + endIst.month - (months - 1);
+          return {
+            year: Math.floor(idx / 12),
+            month: ((idx % 12) + 12) % 12,
+          };
+        })();
+    const startBucketIdx = startAnchorIst.year * 12 + startAnchorIst.month;
+    const endBucketIdx = endIst.year * 12 + endIst.month;
+    const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    for (
+      let idx = startBucketIdx, safety = 0;
+      idx <= endBucketIdx && safety < 36;
+      idx += 1, safety += 1
+    ) {
+      const bYear = Math.floor(idx / 12);
+      const bMonth = ((idx % 12) + 12) % 12;
+      const monthKey = `${bYear}-${String(bMonth + 1).padStart(2, '0')}`;
+      const label = `${MONTH_SHORT[bMonth]} ${String(bYear).slice(-2)}`;
+      const bucket = {
+        monthKey,
+        label,
+        allocated: 0,
+        processed: 0,
+        positive: 0,
+        negative: 0,
+        converted: 0,
+        disbursedCount: 0,
+        disbursedAmount: 0,
+      };
+      monthBuckets.push(bucket);
+      monthBucketMap.set(monthKey, bucket);
+    }
+
+    // Prepare team movement buckets
+    const teamMovementMap = new Map<string, {
+      teamId: string;
+      teamName: string;
+      managerName: string;
+      membersCount: number;
+      assignedLeads: number;
+      processedLeads: number;
+      positiveResponses: number;
+      negativeResponses: number;
+      pendingLeads: number;
+      convertedLeads: number;
+      rejectedLeads: number;
+      disbursedCount: number;
+      disbursedAmount: number;
+    }>();
+
+    const getTeamBucket = (tid: string) => {
+      const key = tid && teamMetaMap.has(tid) ? tid : 'UNASSIGNED';
+      if (!teamMovementMap.has(key)) {
+        const meta = teamMetaMap.get(key);
+        teamMovementMap.set(key, {
+          teamId: key,
+          teamName: meta?.teamName || 'Direct / Unassigned Team',
+          managerName: meta?.managerName || '—',
+          membersCount: meta?.membersCount || 0,
+          assignedLeads: 0,
+          processedLeads: 0,
+          positiveResponses: 0,
+          negativeResponses: 0,
+          pendingLeads: 0,
+          convertedLeads: 0,
+          rejectedLeads: 0,
+          disbursedCount: 0,
+          disbursedAmount: 0,
+        });
+      }
+      return teamMovementMap.get(key)!;
+    };
+
+    if (!teamFilterId && isGlobalAdmin) {
+      teamMetaMap.forEach((_, tid) => {
+        getTeamBucket(tid);
+      });
+    } else if (teamFilterId && teamMetaMap.has(teamFilterId)) {
+      getTeamBucket(teamFilterId);
+    }
+
+    // Build exact date-filtered queries
+    const dateRangeCond: any = {};
+    if (rangeStart) dateRangeCond.$gte = rangeStart;
+    if (rangeEnd) dateRangeCond.$lte = rangeEnd;
+    const hasDateRange = Object.keys(dateRangeCond).length > 0;
+
+    const leadFilter: any = { isDeleted: { $ne: true } };
+    if (hasDateRange) {
+      leadFilter.createdAt = dateRangeCond;
+    }
+    if (teamFilterId === 'UNASSIGNED' && !allowedUserIds) {
+      leadFilter.$or = [
+        { assignedTo: null },
+        { assignedTo: { $exists: false } },
+        ...(effectiveMixedIds && effectiveMixedIds.length
+          ? [{ assignedTo: { $in: effectiveMixedIds } }]
+          : []),
+      ];
+    } else if (effectiveMixedIds) {
+      leadFilter.assignedTo = { $in: effectiveMixedIds };
+    }
+
+    const pageMatch: any = { isDeleted: false, pageType: 'SHEET' };
+    if (hasDateRange) {
+      pageMatch.createdAt = dateRangeCond;
+    }
+    if (teamFilterId && teamFilterId !== 'UNASSIGNED' && Types.ObjectId.isValid(teamFilterId)) {
+      const teamObjId = new Types.ObjectId(teamFilterId);
+      pageMatch.$or = [
+        { teamId: teamObjId },
+        ...(effectiveObjIds && effectiveObjIds.length
+          ? [{ assignedMemberId: { $in: effectiveObjIds } }]
+          : []),
+      ];
+    } else if (effectiveObjIds) {
+      pageMatch.assignedMemberId = { $in: effectiveObjIds };
+    }
+
+    const appFilter: any = { status: 'DISBURSED' };
+    if (hasDateRange) {
+      appFilter.createdAt = dateRangeCond;
+    }
+    if (effectiveObjIds) {
+      appFilter.assignedTo = { $in: effectiveObjIds };
+    }
+
+    const fetchLeads = sourceFilter !== 'NOTION';
+    const fetchNotion = sourceFilter !== 'CRM';
+
+    const [leads, notionSheets, disbursedApps] = await Promise.all([
+      fetchLeads
+        ? this.leadModel
+            .find(leadFilter)
+            .select('status omsTicketStatus omsDisbursedAmount loanAmount loanType leadSource assignedTo createdAt')
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+      fetchNotion
+        ? this.pageModel
+            .aggregate([
+              { $match: pageMatch },
+              {
+                $project: {
+                  teamId: 1,
+                  assignedMemberId: 1,
+                  createdBy: 1,
+                  createdAt: 1,
+                  totalRows: { $size: { $ifNull: ['$rows', []] } },
+                  workedDisps: {
+                    $filter: {
+                      input: {
+                        $map: {
+                          input: { $slice: [{ $ifNull: ['$rows', []] }, 5000] },
+                          as: 'r',
+                          in: {
+                            $concat: [
+                              { $toLower: { $trim: { input: { $toString: { $ifNull: ['$$r.disposition', ''] } } } } },
+                              '|',
+                              { $toLower: { $trim: { input: { $toString: { $ifNull: ['$$r.status', { $ifNull: ['$$r.Status', ''] }] } } } } },
+                              '|',
+                              { $toLower: { $trim: { input: { $toString: { $ifNull: ['$$r.feedback_notes', { $ifNull: ['$$r.remarks', { $ifNull: ['$$r.Remarks', ''] }] }] } } } } },
+                            ],
+                          },
+                        },
+                      },
+                      as: 'dispStr',
+                      cond: { $ne: ['$$dispStr', '||'] },
+                    },
+                  },
+                },
+              },
+            ])
+            .exec()
+        : Promise.resolve([]),
+      fetchLeads
+        ? this.applicationModel
+            .find(appFilter)
+            .select('disbursedAmount sanctionedAmount loanAmount assignedTo createdAt')
+            .lean()
+            .exec()
+        : Promise.resolve([]),
+    ]);
+
+    const statusCounts = { new: 0, contacted: 0, followUp: 0, approved: 0, rejected: 0 };
+    const sourceCounts = { website: 0, facebook: 0, google: 0, instagram: 0, manual: 0, dialer: 0 };
+    const monthlyLeadCounts = new Array<number>(12).fill(0);
+    const productCounts = new Map<string, number>();
+
+    let notionLeadsCount = 0;
+    let totalAssigned = 0;
+    let totalProcessed = 0;
+    let totalPositive = 0;
+    let totalNegative = 0;
+    let totalConverted = 0;
+    let totalRejected = 0;
+    let totalDisbursedCount = 0;
+    let totalDisbursedAmount = 0;
+
+    for (const l of leads as any[]) {
+      totalAssigned += 1;
+      const dt = l.createdAt ? new Date(l.createdAt) : null;
+      const dtIst = dt && !Number.isNaN(dt.getTime()) ? getIstParts(dt) : null;
+      if (dtIst && dtIst.year === currentYear) {
+        monthlyLeadCounts[dtIst.month] += 1;
+      }
+
+      // Product breakdown
+      const pName = (l.loanType || '').toString().trim() || 'Personal Loan';
+      productCounts.set(pName, (productCounts.get(pName) || 0) + 1);
+
+      // Source breakdown
+      const src = (l.leadSource || '').toString().toLowerCase();
+      if (src.includes('notion')) notionLeadsCount += 1;
+      if (src.includes('web')) sourceCounts.website += 1;
+      else if (src.includes('fb') || src.includes('facebook')) sourceCounts.facebook += 1;
+      else if (src.includes('google') || src.includes('ads')) sourceCounts.google += 1;
+      else if (src.includes('insta')) sourceCounts.instagram += 1;
+      else if (src.includes('dial') || src.includes('call')) sourceCounts.dialer += 1;
+      else sourceCounts.manual += 1;
+
+      const st = (l.status || 'NEW').toString().toUpperCase();
+      const omsSt = (l.omsTicketStatus || '').toString().toLowerCase();
+      const disbAmt = Number(l.omsDisbursedAmount) || 0;
+      const isDisbursed = disbAmt > 0 || omsSt.includes('disburs');
+      const isConverted = st === 'CONVERTED' || isDisbursed || omsSt.includes('approv');
+      const isRejected = st === 'LOST' || omsSt.includes('reject') || omsSt.includes('declin');
+      const isPositive = isConverted || st === 'QUALIFIED' || st === 'CONTACTED';
+      const isProcessed = st !== 'NEW' || Boolean(omsSt);
+
+      if (isDisbursed) {
+        statusCounts.approved += 1;
+        totalDisbursedCount += 1;
+        totalDisbursedAmount += disbAmt;
+      } else if (isConverted) {
+        statusCounts.approved += 1;
+      } else if (isRejected) {
+        statusCounts.rejected += 1;
+      } else if (st === 'QUALIFIED') {
+        statusCounts.followUp += 1;
+      } else if (st === 'CONTACTED') {
+        statusCounts.contacted += 1;
+      } else {
+        statusCounts.new += 1;
+      }
+
+      if (isProcessed) totalProcessed += 1;
+      if (isPositive) totalPositive += 1;
+      if (isRejected) {
+        totalNegative += 1;
+        totalRejected += 1;
+      }
+      if (isConverted) totalConverted += 1;
+
+      // Month bucket (query already bounded to [rangeStart, rangeEnd] in IST)
+      if (dtIst) {
+        const mBucket = monthBucketMap.get(dtIst.ymKey);
+        if (mBucket) {
+          mBucket.allocated += 1;
+          if (isProcessed) mBucket.processed += 1;
+          if (isPositive) mBucket.positive += 1;
+          if (isRejected) mBucket.negative += 1;
+          if (isConverted) mBucket.converted += 1;
+          if (isDisbursed) {
+            mBucket.disbursedCount += 1;
+            mBucket.disbursedAmount += disbAmt;
+          }
+        }
+      }
+
+      // Team bucket
+      const assigneeId = l.assignedTo ? l.assignedTo.toString() : '';
+      const tid = userTeamMap.get(assigneeId) || 'UNASSIGNED';
+      const tb = getTeamBucket(tid);
+      tb.assignedLeads += 1;
+      if (isProcessed) tb.processedLeads += 1;
+      if (isPositive) tb.positiveResponses += 1;
+      if (isRejected) {
+        tb.negativeResponses += 1;
+        tb.rejectedLeads += 1;
+      }
+      if (isConverted) tb.convertedLeads += 1;
+      if (isDisbursed) {
+        tb.disbursedCount += 1;
+        tb.disbursedAmount += disbAmt;
+      }
+    }
+
+    // Also include Application disbursements
+    for (const app of disbursedApps as any[]) {
+      const amt = Number(app.disbursedAmount || app.sanctionedAmount || app.loanAmount || 0);
+      if (amt > 0) {
+        totalDisbursedAmount += amt;
+        const dt = app.createdAt ? new Date(app.createdAt) : null;
+        if (dt && !Number.isNaN(dt.getTime())) {
+          const mKey = getIstParts(dt).ymKey;
+          const mBucket = monthBucketMap.get(mKey);
+          if (mBucket) {
+            mBucket.disbursedAmount += amt;
+          }
+        }
+        const assigneeId = app.assignedTo ? app.assignedTo.toString() : '';
+        const tid = userTeamMap.get(assigneeId) || 'UNASSIGNED';
+        if (teamMovementMap.has(tid)) {
+          teamMovementMap.get(tid)!.disbursedAmount += amt;
+        }
+      }
+    }
+
+    // Classify Notion Sheets into Month-wise & Team-wise Flow
+    const positiveRegex = /interest|follow\s*up|call\s*back|callback|doc|verif|hot|warm|schedule|positive|agreed|eligib|approv|convert|disburs|login|sanction/;
+    const negativeRegex = /not\s*interest|not\s*eligib|reject|wrong\s*number|invalid|dnd|cibil|low\s*score|declin|closed|drop|not\s*required/;
+    const convertedRegex = /convert|approv|login|sanction|disburs/;
+    const rejectedRegex = /reject|declin|not\s*eligib/;
+    const disbursedRegex = /disburs/;
+
+    for (const page of notionSheets as any[]) {
+      const rowCount = Number(page.totalRows) || 0;
+      const workedList: string[] = Array.isArray(page.workedDisps) ? page.workedDisps : [];
+      const memberId = page.assignedMemberId ? page.assignedMemberId.toString() : '';
+      const resolvedTid =
+        (page.teamId ? page.teamId.toString() : '') ||
+        userTeamMap.get(memberId) ||
+        'UNASSIGNED';
+      const tb = getTeamBucket(resolvedTid);
+
+      const dt = page.createdAt ? new Date(page.createdAt) : null;
+      const mKey =
+        dt && !Number.isNaN(dt.getTime())
+          ? getIstParts(dt).ymKey
+          : '';
+      const mBucket = mKey ? monthBucketMap.get(mKey) : undefined;
+
+      totalAssigned += rowCount;
+      totalProcessed += workedList.length;
+      tb.assignedLeads += rowCount;
+      tb.processedLeads += workedList.length;
+      if (mBucket) {
+        mBucket.allocated += rowCount;
+        mBucket.processed += workedList.length;
+      }
+
+      for (const rawStr of workedList) {
+        const text = (rawStr || '').toLowerCase();
+        const isNeg = negativeRegex.test(text);
+        const isDisb = disbursedRegex.test(text);
+        const isConv = !isNeg && convertedRegex.test(text);
+        const isRej = isNeg && rejectedRegex.test(text);
+        const isPos = !isNeg && positiveRegex.test(text);
+
+        if (isNeg) {
+          totalNegative += 1;
+          tb.negativeResponses += 1;
+          if (mBucket) mBucket.negative += 1;
+          if (isRej) {
+            totalRejected += 1;
+            tb.rejectedLeads += 1;
+          }
+        } else if (isPos) {
+          totalPositive += 1;
+          tb.positiveResponses += 1;
+          if (mBucket) mBucket.positive += 1;
+          if (isConv) {
+            totalConverted += 1;
+            tb.convertedLeads += 1;
+            if (mBucket) mBucket.converted += 1;
+          }
+          if (isDisb) {
+            totalDisbursedCount += 1;
+            tb.disbursedCount += 1;
+            if (mBucket) mBucket.disbursedCount += 1;
+          }
+        }
+      }
+    }
+
+    // Finalize pending counts
+    const teamMovement = Array.from(teamMovementMap.values())
+      .map((t) => ({
+        ...t,
+        pendingLeads: Math.max(0, t.assignedLeads - t.convertedLeads - t.rejectedLeads),
+        conversionRate:
+          t.assignedLeads > 0
+            ? Number(((t.convertedLeads / t.assignedLeads) * 100).toFixed(1))
+            : 0,
+      }))
+      .sort((a, b) => b.assignedLeads - a.assignedLeads);
+
+    const productBreakdown = Array.from(productCounts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+
+    const totalPending = Math.max(0, totalAssigned - totalConverted - totalRejected);
+    const activeAgentsCount = effectiveUserIds
+      ? effectiveUserIds.size
+      : allUsers.filter((u: any) => u.isActive !== false).length;
+
+    const teamsList = Array.from(teamMetaMap.values())
+      .filter((t) => {
+        if (isGlobalAdmin || !allowedUserIds) return true;
+        const members = teamMembersMap.get(t.teamId);
+        return members ? Array.from(members).some((id) => allowedUserIds!.has(id)) : false;
+      })
+      .map((t) => ({ teamId: t.teamId, teamName: t.teamName }))
+      .sort((a, b) => a.teamName.localeCompare(b.teamName));
+
+    const result = {
+      success: true,
+      data: {
+        scope: isGlobalAdmin ? 'GLOBAL' : 'HIERARCHY',
+        appliedFilters: {
+          months: isAllTime ? 0 : months,
+          fromDate: options.fromDate || (rangeStart ? getIstParts(rangeStart).ymd : ''),
+          toDate: options.toDate || endIst.ymd,
+          teamId: teamFilterId || 'ALL',
+          source: sourceFilter,
+        },
+        teamsList,
+        overview: {
+          totalAssigned,
+          totalProcessed,
+          totalPositive,
+          totalNegative,
+          totalPending,
+          totalConverted,
+          totalRejected,
+          totalDisbursedCount,
+          totalDisbursedAmount,
+          conversionRate:
+            totalAssigned > 0
+              ? Number(((totalConverted / totalAssigned) * 100).toFixed(1))
+              : 0,
+          activeAgents: activeAgentsCount,
+        },
+        monthlyFlow: monthBuckets,
+        teamMovement,
+        leadBreakdown: {
+          statusCounts,
+          sourceCounts,
+          monthlyLeadCounts,
+          monthlyLeadSeries: monthBuckets.map((b) => ({
+            monthKey: b.monthKey,
+            label: b.label,
+            count: b.allocated,
+          })),
+          kpiCards: {
+            totalLeads: totalAssigned,
+            approvedLeads: statusCounts.approved,
+            rejectedLeads: statusCounts.rejected,
+            disbursedLeads: totalDisbursedCount,
+            followUpLeads: statusCounts.followUp,
+            dialerLeads: sourceCounts.dialer,
+            notionLeads: notionLeadsCount,
+          },
+          productBreakdown,
+        },
+      },
+    };
+
+    this.setInCache(cacheKey, result);
+    return result;
+  }
+
+  async getMobileHome(user: any) {
+    const role = (user?.role || '').toString().toUpperCase();
+    const currentUserId = (user?._id || user?.id || '').toString();
+    const isGlobalAdmin = role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'SUB_ADMIN';
+
+    let scopedObjIds: Types.ObjectId[] | null = null;
+    if (!isGlobalAdmin && currentUserId) {
+      const users = await this.userModel
+        .find({ isActive: { $ne: false } })
+        .select('_id reportsTo')
+        .lean()
+        .exec();
+      const childrenMap = new Map<string, string[]>();
+      users.forEach((u: any) => {
+        if (u.reportsTo) {
+          const m = u.reportsTo.toString();
+          const list = childrenMap.get(m) || [];
+          list.push(u._id.toString());
+          childrenMap.set(m, list);
+        }
+      });
+      const idSet = new Set<string>([currentUserId]);
+      const queue = [currentUserId];
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        for (const c of childrenMap.get(curr) || []) {
+          if (!idSet.has(c)) {
+            idSet.add(c);
+            queue.push(c);
+          }
+        }
+      }
+      scopedObjIds = Array.from(idSet)
+        .filter((id) => Types.ObjectId.isValid(id))
+        .map((id) => new Types.ObjectId(id));
+    }
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    const leadFilter: any = { isDeleted: { $ne: true } };
+    const followUpFilter: any = { isDeleted: { $ne: true }, status: 'PENDING' };
+    if (scopedObjIds) {
+      leadFilter.assignedTo = { $in: scopedObjIds };
+      followUpFilter.assignedTo = { $in: scopedObjIds };
+    }
+
+    const [
+      assignedLeads,
+      newToday,
+      convertedLeads,
+      disbursedLeads,
+      pendingFollowUps,
+      overdueFollowUps,
+      recentLeads,
+      upcomingFollowUps,
+    ] = await Promise.all([
+      this.leadModel.countDocuments(leadFilter),
+      this.leadModel.countDocuments({
+        ...leadFilter,
+        createdAt: { $gte: startOfToday },
+      }),
+      this.leadModel.countDocuments({ ...leadFilter, status: 'CONVERTED' }),
+      this.leadModel.countDocuments({
+        ...leadFilter,
+        $or: [
+          { omsDisbursedAmount: { $gt: 0 } },
+          { omsTicketStatus: { $regex: 'disburs', $options: 'i' } },
+        ],
+      }),
+      this.followUpModel.countDocuments(followUpFilter),
+      this.followUpModel.countDocuments({
+        ...followUpFilter,
+        followUpDate: { $lt: startOfToday },
+      }),
+      this.leadModel
+        .find(leadFilter)
+        .select('leadId fullName phone loanType loanAmount status city createdAt')
+        .sort({ updatedAt: -1 })
+        .limit(5)
+        .lean()
+        .exec(),
+      this.followUpModel
+        .find(followUpFilter)
+        .select('followUpId followUpDate followUpTime priority mode remarks leadId')
+        .populate('leadId', 'fullName phone leadId loanType')
+        .sort({ followUpDate: 1 })
+        .limit(5)
+        .lean()
+        .exec(),
+    ]);
+
+    return {
+      success: true,
+      data: {
+        scope: isGlobalAdmin ? 'GLOBAL' : 'HIERARCHY',
+        summary: {
+          assignedLeads,
+          newToday,
+          pendingFollowUps,
+          overdueFollowUps,
+          convertedLeads,
+          disbursedLeads,
+        },
+        recentLeads,
+        upcomingFollowUps,
+      },
+    };
+  }
 }
