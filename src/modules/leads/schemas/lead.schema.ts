@@ -105,3 +105,9 @@ export class Lead {
 }
 
 export const LeadSchema = SchemaFactory.createForClass(Lead);
+
+LeadSchema.index({ isDeleted: 1, createdAt: -1 });
+LeadSchema.index({ isDeleted: 1, assignedTo: 1, createdAt: -1 });
+LeadSchema.index({ isDeleted: 1, status: 1 });
+LeadSchema.index({ isDeleted: 1, omsTicketStatus: 1 });
+LeadSchema.index({ isDeleted: 1, leadSource: 1 });

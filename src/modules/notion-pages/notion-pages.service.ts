@@ -137,6 +137,10 @@ export class NotionPagesService implements OnModuleInit {
         { background: true },
       );
       console.log('NotionPage indexes verified.');
+      // Pre-warm Admin remarks cache asynchronously so first /notion-remarks visit is instant
+      setTimeout(() => {
+        this.getAllRemarks({ role: 'SUPER_ADMIN' }).catch(() => {});
+      }, 6000);
     } catch (error) {
       console.error('Error building indexes:', error);
     }
@@ -1528,106 +1532,6 @@ export class NotionPagesService implements OnModuleInit {
     return { success: true, field: body.field, value: body.value };
   }
 
-  private async resolveHierarchyOwnerIds(user: any): Promise<Set<string> | null> {
-    const rawRole = this.normalizeRole(user?.role);
-    if (['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole)) {
-      return null;
-    }
-
-    const selfObjId = this.toSafeObjectId(user?._id || user?.userId || user?.id);
-    if (!selfObjId) {
-      return new Set<string>();
-    }
-    const selfIdStr = selfObjId.toString();
-
-    const allUsers = await this.userModel
-      .find({ isActive: { $ne: false } })
-      .select('_id reportsTo teamId')
-      .lean();
-
-    const childrenByManager = new Map<string, string[]>();
-    const userById = new Map<string, any>();
-    for (const u of allUsers as any[]) {
-      const uid = u?._id?.toString();
-      if (!uid) continue;
-      userById.set(uid, u);
-      const mgr = u.reportsTo ? u.reportsTo.toString() : '';
-      if (mgr) {
-        const list = childrenByManager.get(mgr) || [];
-        list.push(uid);
-        childrenByManager.set(mgr, list);
-      }
-    }
-
-    // BFS downward along reportsTo (matches /teams hierarchy org chart)
-    const allowedIds = new Set<string>([selfIdStr]);
-    const queue: string[] = [selfIdStr];
-    while (queue.length > 0) {
-      const curr = queue.shift()!;
-      for (const childId of childrenByManager.get(curr) || []) {
-        if (!allowedIds.has(childId)) {
-          allowedIds.add(childId);
-          queue.push(childId);
-        }
-      }
-    }
-
-    // Root team managers also cover unparented direct team members
-    const selfUser = userById.get(selfIdStr);
-    const selfReportsTo = selfUser?.reportsTo ? selfUser.reportsTo.toString() : '';
-    const managedTeams = await this.teamModel
-      .find({ managerId: selfObjId, isActive: { $ne: false } })
-      .select('_id members')
-      .lean();
-    for (const t of managedTeams as any[]) {
-      const tid = t._id?.toString();
-      const parentUser = selfReportsTo ? userById.get(selfReportsTo) : null;
-      if (parentUser && parentUser.teamId?.toString() === tid) continue;
-      if (Array.isArray(t.members)) {
-        for (const m of t.members) {
-          const mid = m ? m.toString() : '';
-          if (mid && !userById.get(mid)?.reportsTo) {
-            allowedIds.add(mid);
-          }
-        }
-      }
-    }
-
-    return allowedIds;
-  }
-
-  private async buildScopedSheetFilter(
-    allowedOwnerIds: Set<string> | null,
-  ): Promise<Record<string, any>> {
-    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
-    if (!allowedOwnerIds) return pageFilter;
-
-    const ownerObjIds = Array.from(allowedOwnerIds)
-      .filter((id) => Types.ObjectId.isValid(id))
-      .map((id) => new Types.ObjectId(id));
-
-    if (ownerObjIds.length === 0) {
-      pageFilter._id = null;
-      return pageFilter;
-    }
-
-    const ownedFolders = await this.pageModel
-      .find({
-        isDeleted: { $ne: true },
-        assignedMemberId: { $in: ownerObjIds } as any,
-      })
-      .select('_id')
-      .lean();
-    const folderIds = ownedFolders.map((f: any) => f._id).filter(Boolean);
-
-    pageFilter.$or = [
-      { assignedMemberId: { $in: ownerObjIds } },
-      { createdBy: { $in: ownerObjIds } },
-      ...(folderIds.length > 0 ? [{ parentPageId: { $in: folderIds } }] : []),
-    ];
-    return pageFilter;
-  }
-
   async getAllRemarks(
     user: any,
     options?: {
@@ -1639,10 +1543,47 @@ export class NotionPagesService implements OnModuleInit {
     },
   ) {
     const rawRole = this.normalizeRole(user?.role);
-    const allowedOwnerIds = await this.resolveHierarchyOwnerIds(user);
-    const pageFilter = await this.buildScopedSheetFilter(allowedOwnerIds);
+    const isAdmin = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole);
+    const isManager = rawRole === 'MANAGER';
+    const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
 
-    const cacheKey = allowedOwnerIds === null ? 'ALL' : `${rawRole}_${user?._id || 'anon'}`;
+    const userObjId = this.toSafeObjectId(user?._id);
+    const userTeamObjId = this.toSafeObjectId(user?.teamId);
+
+    // Build filter based on role so any authenticated staff member can view remarks safely
+    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
+
+    if (!isAdmin) {
+      if (isManager && (userObjId || userTeamObjId)) {
+        const managedTeams = await this.teamModel.find({
+          isActive: { $ne: false },
+          $or: [
+            ...(userObjId ? [{ managerId: userObjId }, { members: userObjId }] : []),
+            ...(userTeamObjId ? [{ _id: userTeamObjId }] : []),
+          ],
+        }).select('_id').lean();
+        const teamIds = managedTeams.map((t) => t._id);
+        pageFilter.$or = [
+          { teamId: { $in: teamIds } },
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+        ];
+      } else if (isTeamLeader && (userObjId || userTeamObjId)) {
+        pageFilter.$or = [
+          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+        ];
+      } else if (userObjId) {
+        pageFilter.$or = [
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
+        ];
+      }
+    }
+
+    const cacheKey = isAdmin ? 'ALL' : `${rawRole}_${user?._id || 'anon'}`;
     const cached = this.remarksCacheMap.get(cacheKey);
     const now = Date.now();
     let result: any[];
@@ -1652,7 +1593,7 @@ export class NotionPagesService implements OnModuleInit {
     } else {
       let inFlight = this.remarksInFlightMap.get(cacheKey);
       if (!inFlight) {
-        inFlight = this.loadRemarksData(pageFilter, cacheKey, allowedOwnerIds).finally(() => {
+        inFlight = this.loadRemarksData(pageFilter, cacheKey).finally(() => {
           this.remarksInFlightMap.delete(cacheKey);
         });
         this.remarksInFlightMap.set(cacheKey, inFlight);
@@ -1697,18 +1638,13 @@ export class NotionPagesService implements OnModuleInit {
     return result;
   }
 
-  private async loadRemarksData(
-    pageFilter: any,
-    cacheKey: string,
-    allowedOwnerIds?: Set<string> | null,
-  ): Promise<any[]> {
+  private async loadRemarksData(pageFilter: any, cacheKey: string): Promise<any[]> {
     const REMARK_KEYWORDS = ['remark', 'feedback', 'comment', 'note'];
 
     const [rawPages, allTeams, allPageMeta, allUsers] = await Promise.all([
       this.pageModel.aggregate(
         [
           { $match: pageFilter },
-          { $sort: { updatedAt: -1 } },
           {
             $project: {
               title: 1,
@@ -1829,14 +1765,6 @@ export class NotionPagesService implements OnModuleInit {
           (resolvedMemberId && memberTeamNameByUserId.get(resolvedMemberId)) ||
           'Unassigned';
 
-        const createdById = page.createdBy ? page.createdBy.toString() : '';
-        if (allowedOwnerIds && allowedOwnerIds.size > 0) {
-          const ownerMatch =
-            (resolvedMemberId && allowedOwnerIds.has(resolvedMemberId)) ||
-            (!resolvedMemberId && createdById && allowedOwnerIds.has(createdById));
-          if (!ownerMatch) return null;
-        }
-
         const assignedTo = resolvedUser?.name || fallbackFolderName || 'Unassigned';
 
         const colMap: Record<string, string> = {};
@@ -1917,6 +1845,12 @@ export class NotionPagesService implements OnModuleInit {
       })
       .filter(Boolean) as any[];
 
+    result.sort((a, b) => {
+      const tb = new Date(b.updatedAt || b.createdAt || 0).getTime();
+      const ta = new Date(a.updatedAt || a.createdAt || 0).getTime();
+      return tb - ta;
+    });
+
     this.remarksCacheMap.set(cacheKey, { data: result, timestamp: Date.now() });
     return result;
   }
@@ -1959,8 +1893,48 @@ export class NotionPagesService implements OnModuleInit {
       sortOrder?: string;
     },
   ) {
-    const allowedOwnerIds = await this.resolveHierarchyOwnerIds(user);
-    const pageFilter = await this.buildScopedSheetFilter(allowedOwnerIds);
+    const rawRole = this.normalizeRole(user?.role);
+    const isAdmin = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole);
+    const isManager = rawRole === 'MANAGER';
+    const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
+
+    const userObjId = this.toSafeObjectId(user?._id);
+    const userTeamObjId = this.toSafeObjectId(user?.teamId);
+
+    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
+
+    if (!isAdmin) {
+      if (isManager && (userObjId || userTeamObjId)) {
+        const managedTeams = await this.teamModel
+          .find({
+            isActive: { $ne: false },
+            $or: [
+              ...(userObjId ? [{ managerId: userObjId }, { members: userObjId }] : []),
+              ...(userTeamObjId ? [{ _id: userTeamObjId }] : []),
+            ],
+          })
+          .select('_id')
+          .lean();
+        const teamIds = managedTeams.map((t) => t._id);
+        pageFilter.$or = [
+          { teamId: { $in: teamIds } },
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+        ];
+      } else if (isTeamLeader && (userObjId || userTeamObjId)) {
+        pageFilter.$or = [
+          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+        ];
+      } else if (userObjId) {
+        pageFilter.$or = [
+          { assignedMemberId: userObjId },
+          { createdBy: userObjId },
+          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
+        ];
+      }
+    }
 
     const [sheets, allTeams, allPageMeta, allUsers] = await Promise.all([
       this.pageModel.aggregate(

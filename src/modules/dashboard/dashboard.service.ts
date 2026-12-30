@@ -19,7 +19,7 @@ import { SlaConfigService } from '../sla-config/sla-config.service';
 @Injectable()
 export class DashboardService {
   private cache = new Map<string, { data: any; timestamp: number }>();
-  private readonly CACHE_TTL = 60 * 1000; // 60 seconds
+  private readonly CACHE_TTL = 120 * 1000; // 2 minutes cache
 
   private getFromCache(key: string): any | null {
     const entry = this.cache.get(key);
@@ -31,6 +31,99 @@ export class DashboardService {
 
   private setInCache(key: string, data: any) {
     this.cache.set(key, { data, timestamp: Date.now() });
+  }
+
+  /**
+   * Computes total Notion rows & 4-stage pipeline counts in a single $project pass
+   * without $unwind: '$rows' (prevents Atlas Free Tier OOM/CPU stalls).
+   */
+  private async aggregateNotionPipeline(matchQuery: Record<string, any>) {
+    const statusExpr = {
+      $toString: { $ifNull: ['$$r.status', { $ifNull: ['$$r.Status', ''] }] },
+    };
+    const [agg] = await this.pageModel
+      .aggregate(
+        [
+          { $match: matchQuery },
+          {
+            $project: {
+              total: { $size: { $ifNull: ['$rows', []] } },
+              docCount: {
+                $size: {
+                  $filter: {
+                    input: { $ifNull: ['$rows', []] },
+                    as: 'r',
+                    cond: {
+                      $regexMatch: {
+                        input: statusExpr,
+                        regex: 'doc|verif',
+                        options: 'i',
+                      },
+                    },
+                  },
+                },
+              },
+              uwCount: {
+                $size: {
+                  $filter: {
+                    input: { $ifNull: ['$rows', []] },
+                    as: 'r',
+                    cond: {
+                      $regexMatch: {
+                        input: statusExpr,
+                        regex: 'underwrit|credit|process',
+                        options: 'i',
+                      },
+                    },
+                  },
+                },
+              },
+              appCount: {
+                $size: {
+                  $filter: {
+                    input: { $ifNull: ['$rows', []] },
+                    as: 'r',
+                    cond: {
+                      $regexMatch: {
+                        input: statusExpr,
+                        regex: 'approv|disburs',
+                        options: 'i',
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: '$total' },
+              docCount: { $sum: '$docCount' },
+              uwCount: { $sum: '$uwCount' },
+              appCount: { $sum: '$appCount' },
+            },
+          },
+        ],
+        { allowDiskUse: true },
+      )
+      .exec();
+
+    const total = Number(agg?.total) || 0;
+    const docVerif = Number(agg?.docCount) || 0;
+    const uwCredit = Number(agg?.uwCount) || 0;
+    const approved = Number(agg?.appCount) || 0;
+    const newLeads = Math.max(0, total - docVerif - uwCredit - approved);
+
+    return {
+      totalLeads: total,
+      pipelineData: [
+        { stage: 'New Leads', count: newLeads },
+        { stage: 'Document Verification', count: docVerif },
+        { stage: 'Underwriting / Credit', count: uwCredit },
+        { stage: 'Approved / Disbursed', count: approved },
+      ],
+    };
   }
 
   constructor(
@@ -117,71 +210,8 @@ export class DashboardService {
           .exec();
       }
 
-      const aggregateResult = await this.pageModel.aggregate([
-        { $match: aggregateMatch },
-        { $project: { rowCount: { $size: { $ifNull: ['$rows', []] } } } },
-        { $group: { _id: null, total: { $sum: '$rowCount' } } },
-      ]);
-      const totalLeads = aggregateResult[0]?.total || 0;
-
-      const pipeline: Record<string, number> = {
-        'New Leads': 0,
-        'Document Verification': 0,
-        'Underwriting / Credit': 0,
-        'Approved / Disbursed': 0,
-      };
-      const statusCounts = await this.pageModel.aggregate([
-        { $match: aggregateMatch },
-        { $unwind: '$rows' },
-        {
-          $project: {
-            status: {
-              $toLower: {
-                $trim: {
-                  input: {
-                    $toString: {
-                      $ifNull: [
-                        '$rows.status',
-                        { $ifNull: ['$rows.Status', 'New Leads'] },
-                      ],
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]);
-      statusCounts.forEach(({ _id: s, count }) => {
-        if (!s) s = 'new leads';
-        if (s.includes('doc') || s.includes('verif'))
-          pipeline['Document Verification'] += count;
-        else if (
-          s.includes('underwrit') ||
-          s.includes('credit') ||
-          s.includes('process')
-        )
-          pipeline['Underwriting / Credit'] += count;
-        else if (s.includes('approv') || s.includes('disburs'))
-          pipeline['Approved / Disbursed'] += count;
-        else pipeline['New Leads'] += count;
-      });
-      const pipelineData = [
-        { stage: 'New Leads', count: pipeline['New Leads'] },
-        {
-          stage: 'Document Verification',
-          count: pipeline['Document Verification'],
-        },
-        {
-          stage: 'Underwriting / Credit',
-          count: pipeline['Underwriting / Credit'],
-        },
-        {
-          stage: 'Approved / Disbursed',
-          count: pipeline['Approved / Disbursed'],
-        },
-      ];
+      const { totalLeads, pipelineData } =
+        await this.aggregateNotionPipeline(aggregateMatch);
 
       const result = {
         success: true,
@@ -217,71 +247,11 @@ export class DashboardService {
         assignedMemberId: user.id || user._id,
         isDeleted: false,
       });
-      const aggregateResult = await this.pageModel.aggregate([
-        { $match: { assignedMemberId: user.id || user._id, isDeleted: false } },
-        { $project: { rowCount: { $size: { $ifNull: ['$rows', []] } } } },
-        { $group: { _id: null, total: { $sum: '$rowCount' } } },
-      ]);
-      const myLeads = aggregateResult[0]?.total || 0;
-
-      const pipeline: Record<string, number> = {
-        'New Leads': 0,
-        'Document Verification': 0,
-        'Underwriting / Credit': 0,
-        'Approved / Disbursed': 0,
-      };
-      const statusCounts = await this.pageModel.aggregate([
-        { $match: { assignedMemberId: user.id || user._id, isDeleted: false } },
-        { $unwind: '$rows' },
-        {
-          $project: {
-            status: {
-              $toLower: {
-                $trim: {
-                  input: {
-                    $toString: {
-                      $ifNull: [
-                        '$rows.status',
-                        { $ifNull: ['$rows.Status', 'New Leads'] },
-                      ],
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]);
-      statusCounts.forEach(({ _id: s, count }) => {
-        if (!s) s = 'new leads';
-        if (s.includes('doc') || s.includes('verif'))
-          pipeline['Document Verification'] += count;
-        else if (
-          s.includes('underwrit') ||
-          s.includes('credit') ||
-          s.includes('process')
-        )
-          pipeline['Underwriting / Credit'] += count;
-        else if (s.includes('approv') || s.includes('disburs'))
-          pipeline['Approved / Disbursed'] += count;
-        else pipeline['New Leads'] += count;
-      });
-      const pipelineData = [
-        { stage: 'New Leads', count: pipeline['New Leads'] },
-        {
-          stage: 'Document Verification',
-          count: pipeline['Document Verification'],
-        },
-        {
-          stage: 'Underwriting / Credit',
-          count: pipeline['Underwriting / Credit'],
-        },
-        {
-          stage: 'Approved / Disbursed',
-          count: pipeline['Approved / Disbursed'],
-        },
-      ];
+      const { totalLeads: myLeads, pipelineData } =
+        await this.aggregateNotionPipeline({
+          assignedMemberId: user.id || user._id,
+          isDeleted: false,
+        });
 
       const result = {
         success: true,
@@ -314,69 +284,9 @@ export class DashboardService {
       this.roleModel.countDocuments({ isActive: true }),
     ]);
 
-    const pipeline: Record<string, number> = {
-      'New Leads': 0,
-      'Document Verification': 0,
-      'Underwriting / Credit': 0,
-      'Approved / Disbursed': 0,
-    };
-
-    const statusCounts = await this.pageModel.aggregate([
-      { $match: { isDeleted: false } },
-      { $unwind: '$rows' },
-      {
-        $project: {
-          status: {
-            $toLower: {
-              $trim: {
-                input: {
-                  $toString: {
-                    $ifNull: [
-                      '$rows.status',
-                      { $ifNull: ['$rows.Status', 'New Leads'] },
-                    ],
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-    ]);
-
-    statusCounts.forEach(({ _id: s, count }) => {
-      if (!s) s = 'new leads';
-      if (s.includes('doc') || s.includes('verif')) {
-        pipeline['Document Verification'] += count;
-      } else if (
-        s.includes('underwrit') ||
-        s.includes('credit') ||
-        s.includes('process')
-      ) {
-        pipeline['Underwriting / Credit'] += count;
-      } else if (s.includes('approv') || s.includes('disburs')) {
-        pipeline['Approved / Disbursed'] += count;
-      } else {
-        pipeline['New Leads'] += count;
-      }
+    const { pipelineData } = await this.aggregateNotionPipeline({
+      isDeleted: false,
     });
-
-    const pipelineData = [
-      { stage: 'New Leads', count: pipeline['New Leads'] },
-      {
-        stage: 'Document Verification',
-        count: pipeline['Document Verification'],
-      },
-      {
-        stage: 'Underwriting / Credit',
-        count: pipeline['Underwriting / Credit'],
-      },
-      {
-        stage: 'Approved / Disbursed',
-        count: pipeline['Approved / Disbursed'],
-      },
-    ];
 
     const recentUsers = await this.userModel
       .find()
@@ -1276,12 +1186,78 @@ export class DashboardService {
     const fetchLeads = sourceFilter !== 'NOTION';
     const fetchNotion = sourceFilter !== 'CRM';
 
-    const [leads, notionSheets, disbursedApps] = await Promise.all([
+    const [leadGroups, notionSheets, disbursedAppGroups] = await Promise.all([
       fetchLeads
         ? this.leadModel
-            .find(leadFilter)
-            .select('status omsTicketStatus omsDisbursedAmount loanAmount loanType leadSource assignedTo createdAt')
-            .lean()
+            .aggregate(
+              [
+                { $match: leadFilter },
+                {
+                  $project: {
+                    ym: {
+                      $cond: [
+                        { $ifNull: ['$createdAt', false] },
+                        {
+                          $dateToString: {
+                            format: '%Y-%m',
+                            date: '$createdAt',
+                            timezone: '+05:30',
+                          },
+                        },
+                        '',
+                      ],
+                    },
+                    assignedToStr: {
+                      $cond: [
+                        { $ifNull: ['$assignedTo', false] },
+                        { $toString: '$assignedTo' },
+                        '',
+                      ],
+                    },
+                    st: { $toUpper: { $ifNull: ['$status', 'NEW'] } },
+                    omsSt: { $toLower: { $ifNull: ['$omsTicketStatus', ''] } },
+                    disbAmt: { $ifNull: ['$omsDisbursedAmount', 0] },
+                    src: { $toLower: { $ifNull: ['$leadSource', ''] } },
+                    loanTypeRaw: { $trim: { input: { $ifNull: ['$loanType', ''] } } },
+                  },
+                },
+                {
+                  $group: {
+                    _id: {
+                      ym: '$ym',
+                      assignedToStr: '$assignedToStr',
+                      st: '$st',
+                      isDisbursed: {
+                        $or: [
+                          { $gt: ['$disbAmt', 0] },
+                          { $regexMatch: { input: '$omsSt', regex: 'disburs' } },
+                        ],
+                      },
+                      isOmsApprov: { $regexMatch: { input: '$omsSt', regex: 'approv' } },
+                      isOmsReject: { $regexMatch: { input: '$omsSt', regex: 'reject|declin' } },
+                      hasOms: { $ne: ['$omsSt', ''] },
+                      srcBucket: {
+                        $switch: {
+                          branches: [
+                            { case: { $regexMatch: { input: '$src', regex: 'web' } }, then: 'website' },
+                            { case: { $regexMatch: { input: '$src', regex: 'fb|facebook' } }, then: 'facebook' },
+                            { case: { $regexMatch: { input: '$src', regex: 'google|ads' } }, then: 'google' },
+                            { case: { $regexMatch: { input: '$src', regex: 'insta' } }, then: 'instagram' },
+                            { case: { $regexMatch: { input: '$src', regex: 'dial|call' } }, then: 'dialer' },
+                          ],
+                          default: 'manual',
+                        },
+                      },
+                      isNotionSrc: { $regexMatch: { input: '$src', regex: 'notion' } },
+                      loanType: '$loanTypeRaw',
+                    },
+                    count: { $sum: 1 },
+                    totalDisbAmt: { $sum: '$disbAmt' },
+                  },
+                },
+              ],
+              { allowDiskUse: true },
+            )
             .exec()
         : Promise.resolve([]),
       fetchNotion
@@ -1323,9 +1299,46 @@ export class DashboardService {
         : Promise.resolve([]),
       fetchLeads
         ? this.applicationModel
-            .find(appFilter)
-            .select('disbursedAmount sanctionedAmount loanAmount assignedTo createdAt')
-            .lean()
+            .aggregate(
+              [
+                { $match: appFilter },
+                {
+                  $group: {
+                    _id: {
+                      ym: {
+                        $cond: [
+                          { $ifNull: ['$createdAt', false] },
+                          {
+                            $dateToString: {
+                              format: '%Y-%m',
+                              date: '$createdAt',
+                              timezone: '+05:30',
+                            },
+                          },
+                          '',
+                        ],
+                      },
+                      assignedToStr: {
+                        $cond: [
+                          { $ifNull: ['$assignedTo', false] },
+                          { $toString: '$assignedTo' },
+                          '',
+                        ],
+                      },
+                    },
+                    totalAmt: {
+                      $sum: {
+                        $ifNull: [
+                          '$disbursedAmount',
+                          { $ifNull: ['$sanctionedAmount', { $ifNull: ['$loanAmount', 0] }] },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+              { allowDiskUse: true },
+            )
             .exec()
         : Promise.resolve([]),
     ]);
@@ -1345,109 +1358,110 @@ export class DashboardService {
     let totalDisbursedCount = 0;
     let totalDisbursedAmount = 0;
 
-    for (const l of leads as any[]) {
-      totalAssigned += 1;
-      const dt = l.createdAt ? new Date(l.createdAt) : null;
-      const dtIst = dt && !Number.isNaN(dt.getTime()) ? getIstParts(dt) : null;
-      if (dtIst && dtIst.year === currentYear) {
-        monthlyLeadCounts[dtIst.month] += 1;
+    for (const g of leadGroups as any[]) {
+      const k = g?._id || {};
+      const cnt = Number(g?.count) || 0;
+      const disbAmt = Number(g?.totalDisbAmt) || 0;
+      if (cnt <= 0) continue;
+
+      totalAssigned += cnt;
+      const ym = String(k.ym || '');
+      if (ym.length === 7) {
+        const gYear = Number(ym.slice(0, 4));
+        const gMonthIdx = Number(ym.slice(5, 7)) - 1;
+        if (gYear === currentYear && gMonthIdx >= 0 && gMonthIdx < 12) {
+          monthlyLeadCounts[gMonthIdx] += cnt;
+        }
       }
 
-      // Product breakdown
-      const pName = (l.loanType || '').toString().trim() || 'Personal Loan';
-      productCounts.set(pName, (productCounts.get(pName) || 0) + 1);
+      const pName = String(k.loanType || '').trim() || 'Personal Loan';
+      productCounts.set(pName, (productCounts.get(pName) || 0) + cnt);
 
-      // Source breakdown
-      const src = (l.leadSource || '').toString().toLowerCase();
-      if (src.includes('notion')) notionLeadsCount += 1;
-      if (src.includes('web')) sourceCounts.website += 1;
-      else if (src.includes('fb') || src.includes('facebook')) sourceCounts.facebook += 1;
-      else if (src.includes('google') || src.includes('ads')) sourceCounts.google += 1;
-      else if (src.includes('insta')) sourceCounts.instagram += 1;
-      else if (src.includes('dial') || src.includes('call')) sourceCounts.dialer += 1;
-      else sourceCounts.manual += 1;
+      if (k.isNotionSrc) notionLeadsCount += cnt;
+      const sb = String(k.srcBucket || 'manual') as keyof typeof sourceCounts;
+      if (sb in sourceCounts) {
+        sourceCounts[sb] += cnt;
+      } else {
+        sourceCounts.manual += cnt;
+      }
 
-      const st = (l.status || 'NEW').toString().toUpperCase();
-      const omsSt = (l.omsTicketStatus || '').toString().toLowerCase();
-      const disbAmt = Number(l.omsDisbursedAmount) || 0;
-      const isDisbursed = disbAmt > 0 || omsSt.includes('disburs');
-      const isConverted = st === 'CONVERTED' || isDisbursed || omsSt.includes('approv');
-      const isRejected = st === 'LOST' || omsSt.includes('reject') || omsSt.includes('declin');
+      const st = String(k.st || 'NEW').toUpperCase();
+      const isDisbursed = Boolean(k.isDisbursed);
+      const isConverted = st === 'CONVERTED' || isDisbursed || Boolean(k.isOmsApprov);
+      const isRejected = st === 'LOST' || Boolean(k.isOmsReject);
       const isPositive = isConverted || st === 'QUALIFIED' || st === 'CONTACTED';
-      const isProcessed = st !== 'NEW' || Boolean(omsSt);
+      const isProcessed = st !== 'NEW' || Boolean(k.hasOms);
 
       if (isDisbursed) {
-        statusCounts.approved += 1;
-        totalDisbursedCount += 1;
+        statusCounts.approved += cnt;
+        totalDisbursedCount += cnt;
         totalDisbursedAmount += disbAmt;
       } else if (isConverted) {
-        statusCounts.approved += 1;
+        statusCounts.approved += cnt;
       } else if (isRejected) {
-        statusCounts.rejected += 1;
+        statusCounts.rejected += cnt;
       } else if (st === 'QUALIFIED') {
-        statusCounts.followUp += 1;
+        statusCounts.followUp += cnt;
       } else if (st === 'CONTACTED') {
-        statusCounts.contacted += 1;
+        statusCounts.contacted += cnt;
       } else {
-        statusCounts.new += 1;
+        statusCounts.new += cnt;
       }
 
-      if (isProcessed) totalProcessed += 1;
-      if (isPositive) totalPositive += 1;
+      if (isProcessed) totalProcessed += cnt;
+      if (isPositive) totalPositive += cnt;
       if (isRejected) {
-        totalNegative += 1;
-        totalRejected += 1;
+        totalNegative += cnt;
+        totalRejected += cnt;
       }
-      if (isConverted) totalConverted += 1;
+      if (isConverted) totalConverted += cnt;
 
-      // Month bucket (query already bounded to [rangeStart, rangeEnd] in IST)
-      if (dtIst) {
-        const mBucket = monthBucketMap.get(dtIst.ymKey);
+      if (ym) {
+        const mBucket = monthBucketMap.get(ym);
         if (mBucket) {
-          mBucket.allocated += 1;
-          if (isProcessed) mBucket.processed += 1;
-          if (isPositive) mBucket.positive += 1;
-          if (isRejected) mBucket.negative += 1;
-          if (isConverted) mBucket.converted += 1;
+          mBucket.allocated += cnt;
+          if (isProcessed) mBucket.processed += cnt;
+          if (isPositive) mBucket.positive += cnt;
+          if (isRejected) mBucket.negative += cnt;
+          if (isConverted) mBucket.converted += cnt;
           if (isDisbursed) {
-            mBucket.disbursedCount += 1;
+            mBucket.disbursedCount += cnt;
             mBucket.disbursedAmount += disbAmt;
           }
         }
       }
 
-      // Team bucket
-      const assigneeId = l.assignedTo ? l.assignedTo.toString() : '';
+      const assigneeId = String(k.assignedToStr || '');
       const tid = userTeamMap.get(assigneeId) || 'UNASSIGNED';
       const tb = getTeamBucket(tid);
-      tb.assignedLeads += 1;
-      if (isProcessed) tb.processedLeads += 1;
-      if (isPositive) tb.positiveResponses += 1;
+      tb.assignedLeads += cnt;
+      if (isProcessed) tb.processedLeads += cnt;
+      if (isPositive) tb.positiveResponses += cnt;
       if (isRejected) {
-        tb.negativeResponses += 1;
-        tb.rejectedLeads += 1;
+        tb.negativeResponses += cnt;
+        tb.rejectedLeads += cnt;
       }
-      if (isConverted) tb.convertedLeads += 1;
+      if (isConverted) tb.convertedLeads += cnt;
       if (isDisbursed) {
-        tb.disbursedCount += 1;
+        tb.disbursedCount += cnt;
         tb.disbursedAmount += disbAmt;
       }
     }
 
     // Also include Application disbursements
-    for (const app of disbursedApps as any[]) {
-      const amt = Number(app.disbursedAmount || app.sanctionedAmount || app.loanAmount || 0);
+    for (const appGroup of disbursedAppGroups as any[]) {
+      const k = appGroup?._id || {};
+      const amt = Number(appGroup?.totalAmt) || 0;
       if (amt > 0) {
         totalDisbursedAmount += amt;
-        const dt = app.createdAt ? new Date(app.createdAt) : null;
-        if (dt && !Number.isNaN(dt.getTime())) {
-          const mKey = getIstParts(dt).ymKey;
-          const mBucket = monthBucketMap.get(mKey);
+        const ym = String(k.ym || '');
+        if (ym) {
+          const mBucket = monthBucketMap.get(ym);
           if (mBucket) {
             mBucket.disbursedAmount += amt;
           }
         }
-        const assigneeId = app.assignedTo ? app.assignedTo.toString() : '';
+        const assigneeId = String(k.assignedToStr || '');
         const tid = userTeamMap.get(assigneeId) || 'UNASSIGNED';
         if (teamMovementMap.has(tid)) {
           teamMovementMap.get(tid)!.disbursedAmount += amt;
