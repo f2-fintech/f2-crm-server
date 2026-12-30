@@ -34,7 +34,7 @@ const MIME_XLSX =
 @ApiTags('Customer & MIS Suite')
 @ApiBearerAuth()
 @UseGuards(AuthGuard('jwt'), RolesGuard)
-@Roles('SUPER_ADMIN', 'ADMIN')
+@Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
 @Controller('drive-directory')
 export class MisSuiteController {
   constructor(

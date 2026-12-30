@@ -2,6 +2,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
@@ -11,11 +12,38 @@ import { UpdateRoleDto } from './dto/update-role.dto';
 import { Role, RoleDocument } from './schemas/role.schema';
 
 @Injectable()
-export class RolesService {
+export class RolesService implements OnModuleInit {
   constructor(
     @InjectModel(Role.name)
     private readonly roleModel: Model<RoleDocument>,
   ) {}
+
+  async onModuleInit() {
+    try {
+      const exists = await this.roleModel.findOne({ name: 'SUB_ADMIN' }).lean();
+      if (!exists) {
+        await this.roleModel.create({
+          name: 'SUB_ADMIN',
+          displayName: 'Sub Admin',
+          description:
+            'Data Analyst & Data Operations (Notion Workspace, Drive Allocation, MIS Search, Dialer Logs, Analytics, Exports) without System Administration rights.',
+          permissions: [
+            'notion:manage',
+            'drive:allocate',
+            'mis:read',
+            'mis:export',
+            'dialer:read',
+            'leads:read',
+            'leads:export',
+            'analytics:read',
+          ],
+          isActive: true,
+        });
+      }
+    } catch {
+      // Ignore if DB connection is not ready yet
+    }
+  }
 
   /**
    * Create Role

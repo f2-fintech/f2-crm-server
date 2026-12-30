@@ -39,6 +39,8 @@ import { F2TicketsService } from './f2-tickets.service';
 import { MisSuiteController } from './mis-suite.controller';
 import { MisSheetsService } from './mis-sheets.service';
 import { CustomerLookupService } from './customer-lookup.service';
+import { DisbursementMappingService } from './disbursement-mapping.service';
+import { Lead, LeadSchema } from '../leads/schemas/lead.schema';
 
 @Module({
   imports: [
@@ -56,6 +58,7 @@ import { CustomerLookupService } from './customer-lookup.service';
       { name: MisRow.name, schema: MisRowSchema },
       { name: MisRecordCheck.name, schema: MisRecordCheckSchema },
       { name: MisRecordRemark.name, schema: MisRecordRemarkSchema },
+      { name: Lead.name, schema: LeadSchema },
     ]),
   ],
   controllers: [
@@ -70,6 +73,7 @@ import { CustomerLookupService } from './customer-lookup.service';
     F2TicketsService,
     MisSheetsService,
     CustomerLookupService,
+    DisbursementMappingService,
   ],
   exports: [
     LocalDirRowStore,
@@ -78,6 +82,7 @@ import { CustomerLookupService } from './customer-lookup.service';
     F2TicketsService,
     MisSheetsService,
     CustomerLookupService,
+    DisbursementMappingService,
   ],
 })
 export class DriveDirectoryModule {}

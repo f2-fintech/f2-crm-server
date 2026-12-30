@@ -153,7 +153,7 @@ export class NotionPagesService implements OnModuleInit {
 
     const role = user.role?.toUpperCase();
 
-    if (!['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
       if (assignedMemberId && assignedMemberId !== user._id.toString()) {
         if (role === 'MANAGER') {
           const assignedUser = await this.userModel
@@ -295,7 +295,7 @@ export class NotionPagesService implements OnModuleInit {
 
   private async checkAccess(page: any, user: any) {
     const rawRole = this.normalizeRole(user?.role);
-    if (['SUPER_ADMIN', 'ADMIN'].includes(rawRole)) return true;
+    if (['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole)) return true;
 
     const userObjId = this.toSafeObjectId(user?._id);
     const userStr = user?._id ? user._id.toString() : '';
@@ -358,7 +358,7 @@ export class NotionPagesService implements OnModuleInit {
   async resolveUserTeamName(user: any): Promise<string> {
     try {
       const rawRole = this.normalizeRole(user?.role);
-      const isAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(rawRole);
+      const isAdmin = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole);
       if (isAdmin) return 'CRM Workspace';
 
       if (['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole)) {
@@ -462,7 +462,7 @@ export class NotionPagesService implements OnModuleInit {
   async getTree(user: any) {
     try {
       const rawRole = this.normalizeRole(user?.role);
-      const isAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(rawRole);
+      const isAdmin = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole);
       const isManager = rawRole === 'MANAGER';
       const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
 
@@ -879,7 +879,7 @@ export class NotionPagesService implements OnModuleInit {
 
   private async buildTeamRootNode(team: any, user: any, role: string) {
     const rawRole = this.normalizeRole(role);
-    const isAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(rawRole);
+    const isAdmin = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole);
     const isManager = rawRole === 'MANAGER';
     const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
 
@@ -1005,7 +1005,7 @@ export class NotionPagesService implements OnModuleInit {
     if (id.startsWith('user_')) {
       const userId = id.replace('user_', '');
 
-      if (!['SUPER_ADMIN', 'ADMIN'].includes(rawRole)) {
+      if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole)) {
         if (userId !== userStr) {
           const targetUser = await this.userModel.findById(userId).lean();
           if (!targetUser) {
@@ -1065,7 +1065,7 @@ export class NotionPagesService implements OnModuleInit {
     if (Types.ObjectId.isValid(id)) {
       const team = await this.teamModel.findById(id).lean();
       if (team) {
-        if (!['SUPER_ADMIN', 'ADMIN'].includes(rawRole)) {
+        if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole)) {
           const isMyTeam =
             user?.teamId?.toString() === id ||
             team.managerId?.toString() === userStr ||
@@ -1133,7 +1133,7 @@ export class NotionPagesService implements OnModuleInit {
       updateData.assignedMemberId !== page.assignedMemberId?.toString()
     ) {
       const role = user.role?.toUpperCase();
-      if (!['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+      if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
         if (role === 'MANAGER') {
           const targetUser = await this.userModel
             .findById(updateData.assignedMemberId)
@@ -1240,7 +1240,7 @@ export class NotionPagesService implements OnModuleInit {
 
   async deletePage(id: string, user: any) {
     const role = user.role?.toUpperCase();
-    if (!['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
       throw new ForbiddenException('Only admins can delete pages');
     }
 
@@ -1339,7 +1339,7 @@ export class NotionPagesService implements OnModuleInit {
 
   async getDeletedPages(user: any) {
     const role = user.role?.toUpperCase();
-    if (!['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
       throw new ForbiddenException('Only admins can view deleted pages');
     }
     const fortyFiveDaysAgo = new Date();
@@ -1361,7 +1361,7 @@ export class NotionPagesService implements OnModuleInit {
 
   async restorePage(id: string, user: any) {
     const role = user.role?.toUpperCase();
-    if (!['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
       throw new ForbiddenException('Only admins can restore pages');
     }
     const page = await this.pageModel.findById(id).lean();
@@ -1390,7 +1390,7 @@ export class NotionPagesService implements OnModuleInit {
     // Restricted to SUPER_ADMIN/ADMIN only — enforced here, not just in the UI,
     // so a direct API call from a non-admin can't bypass the frontend's button gating.
     const role = user.role?.toUpperCase();
-    if (!['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
       throw new ForbiddenException('Only admins can clear page data');
     }
 
@@ -1528,6 +1528,106 @@ export class NotionPagesService implements OnModuleInit {
     return { success: true, field: body.field, value: body.value };
   }
 
+  private async resolveHierarchyOwnerIds(user: any): Promise<Set<string> | null> {
+    const rawRole = this.normalizeRole(user?.role);
+    if (['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(rawRole)) {
+      return null;
+    }
+
+    const selfObjId = this.toSafeObjectId(user?._id || user?.userId || user?.id);
+    if (!selfObjId) {
+      return new Set<string>();
+    }
+    const selfIdStr = selfObjId.toString();
+
+    const allUsers = await this.userModel
+      .find({ isActive: { $ne: false } })
+      .select('_id reportsTo teamId')
+      .lean();
+
+    const childrenByManager = new Map<string, string[]>();
+    const userById = new Map<string, any>();
+    for (const u of allUsers as any[]) {
+      const uid = u?._id?.toString();
+      if (!uid) continue;
+      userById.set(uid, u);
+      const mgr = u.reportsTo ? u.reportsTo.toString() : '';
+      if (mgr) {
+        const list = childrenByManager.get(mgr) || [];
+        list.push(uid);
+        childrenByManager.set(mgr, list);
+      }
+    }
+
+    // BFS downward along reportsTo (matches /teams hierarchy org chart)
+    const allowedIds = new Set<string>([selfIdStr]);
+    const queue: string[] = [selfIdStr];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const childId of childrenByManager.get(curr) || []) {
+        if (!allowedIds.has(childId)) {
+          allowedIds.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+
+    // Root team managers also cover unparented direct team members
+    const selfUser = userById.get(selfIdStr);
+    const selfReportsTo = selfUser?.reportsTo ? selfUser.reportsTo.toString() : '';
+    const managedTeams = await this.teamModel
+      .find({ managerId: selfObjId, isActive: { $ne: false } })
+      .select('_id members')
+      .lean();
+    for (const t of managedTeams as any[]) {
+      const tid = t._id?.toString();
+      const parentUser = selfReportsTo ? userById.get(selfReportsTo) : null;
+      if (parentUser && parentUser.teamId?.toString() === tid) continue;
+      if (Array.isArray(t.members)) {
+        for (const m of t.members) {
+          const mid = m ? m.toString() : '';
+          if (mid && !userById.get(mid)?.reportsTo) {
+            allowedIds.add(mid);
+          }
+        }
+      }
+    }
+
+    return allowedIds;
+  }
+
+  private async buildScopedSheetFilter(
+    allowedOwnerIds: Set<string> | null,
+  ): Promise<Record<string, any>> {
+    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
+    if (!allowedOwnerIds) return pageFilter;
+
+    const ownerObjIds = Array.from(allowedOwnerIds)
+      .filter((id) => Types.ObjectId.isValid(id))
+      .map((id) => new Types.ObjectId(id));
+
+    if (ownerObjIds.length === 0) {
+      pageFilter._id = null;
+      return pageFilter;
+    }
+
+    const ownedFolders = await this.pageModel
+      .find({
+        isDeleted: { $ne: true },
+        assignedMemberId: { $in: ownerObjIds } as any,
+      })
+      .select('_id')
+      .lean();
+    const folderIds = ownedFolders.map((f: any) => f._id).filter(Boolean);
+
+    pageFilter.$or = [
+      { assignedMemberId: { $in: ownerObjIds } },
+      { createdBy: { $in: ownerObjIds } },
+      ...(folderIds.length > 0 ? [{ parentPageId: { $in: folderIds } }] : []),
+    ];
+    return pageFilter;
+  }
+
   async getAllRemarks(
     user: any,
     options?: {
@@ -1539,47 +1639,10 @@ export class NotionPagesService implements OnModuleInit {
     },
   ) {
     const rawRole = this.normalizeRole(user?.role);
-    const isAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(rawRole);
-    const isManager = rawRole === 'MANAGER';
-    const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
+    const allowedOwnerIds = await this.resolveHierarchyOwnerIds(user);
+    const pageFilter = await this.buildScopedSheetFilter(allowedOwnerIds);
 
-    const userObjId = this.toSafeObjectId(user?._id);
-    const userTeamObjId = this.toSafeObjectId(user?.teamId);
-
-    // Build filter based on role so any authenticated staff member can view remarks safely
-    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
-
-    if (!isAdmin) {
-      if (isManager && (userObjId || userTeamObjId)) {
-        const managedTeams = await this.teamModel.find({
-          isActive: { $ne: false },
-          $or: [
-            ...(userObjId ? [{ managerId: userObjId }, { members: userObjId }] : []),
-            ...(userTeamObjId ? [{ _id: userTeamObjId }] : []),
-          ],
-        }).select('_id').lean();
-        const teamIds = managedTeams.map((t) => t._id);
-        pageFilter.$or = [
-          { teamId: { $in: teamIds } },
-          { assignedMemberId: userObjId },
-          { createdBy: userObjId },
-        ];
-      } else if (isTeamLeader && (userObjId || userTeamObjId)) {
-        pageFilter.$or = [
-          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
-          { assignedMemberId: userObjId },
-          { createdBy: userObjId },
-        ];
-      } else if (userObjId) {
-        pageFilter.$or = [
-          { assignedMemberId: userObjId },
-          { createdBy: userObjId },
-          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
-        ];
-      }
-    }
-
-    const cacheKey = isAdmin ? 'ALL' : `${rawRole}_${user?._id || 'anon'}`;
+    const cacheKey = allowedOwnerIds === null ? 'ALL' : `${rawRole}_${user?._id || 'anon'}`;
     const cached = this.remarksCacheMap.get(cacheKey);
     const now = Date.now();
     let result: any[];
@@ -1589,7 +1652,7 @@ export class NotionPagesService implements OnModuleInit {
     } else {
       let inFlight = this.remarksInFlightMap.get(cacheKey);
       if (!inFlight) {
-        inFlight = this.loadRemarksData(pageFilter, cacheKey).finally(() => {
+        inFlight = this.loadRemarksData(pageFilter, cacheKey, allowedOwnerIds).finally(() => {
           this.remarksInFlightMap.delete(cacheKey);
         });
         this.remarksInFlightMap.set(cacheKey, inFlight);
@@ -1634,7 +1697,11 @@ export class NotionPagesService implements OnModuleInit {
     return result;
   }
 
-  private async loadRemarksData(pageFilter: any, cacheKey: string): Promise<any[]> {
+  private async loadRemarksData(
+    pageFilter: any,
+    cacheKey: string,
+    allowedOwnerIds?: Set<string> | null,
+  ): Promise<any[]> {
     const REMARK_KEYWORDS = ['remark', 'feedback', 'comment', 'note'];
 
     const [rawPages, allTeams, allPageMeta, allUsers] = await Promise.all([
@@ -1647,9 +1714,12 @@ export class NotionPagesService implements OnModuleInit {
               title: 1,
               columns: 1,
               createdAt: 1,
+              updatedAt: 1,
               parentPageId: 1,
               teamId: 1,
               assignedMemberId: 1,
+              createdBy: 1,
+              assignmentLogs: 1,
               totalRows: { $size: { $ifNull: ['$rows', []] } },
               workedRows: {
                 $filter: {
@@ -1758,6 +1828,14 @@ export class NotionPagesService implements OnModuleInit {
           (memberTeamIdStr && teamNameById.get(memberTeamIdStr)) ||
           (resolvedMemberId && memberTeamNameByUserId.get(resolvedMemberId)) ||
           'Unassigned';
+
+        const createdById = page.createdBy ? page.createdBy.toString() : '';
+        if (allowedOwnerIds && allowedOwnerIds.size > 0) {
+          const ownerMatch =
+            (resolvedMemberId && allowedOwnerIds.has(resolvedMemberId)) ||
+            (!resolvedMemberId && createdById && allowedOwnerIds.has(createdById));
+          if (!ownerMatch) return null;
+        }
 
         const assignedTo = resolvedUser?.name || fallbackFolderName || 'Unassigned';
 
@@ -1881,48 +1959,8 @@ export class NotionPagesService implements OnModuleInit {
       sortOrder?: string;
     },
   ) {
-    const rawRole = this.normalizeRole(user?.role);
-    const isAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(rawRole);
-    const isManager = rawRole === 'MANAGER';
-    const isTeamLeader = ['TEAM_LEADER', 'TL', 'LEADER'].includes(rawRole);
-
-    const userObjId = this.toSafeObjectId(user?._id);
-    const userTeamObjId = this.toSafeObjectId(user?.teamId);
-
-    const pageFilter: any = { isDeleted: { $ne: true }, pageType: 'SHEET' };
-
-    if (!isAdmin) {
-      if (isManager && (userObjId || userTeamObjId)) {
-        const managedTeams = await this.teamModel
-          .find({
-            isActive: { $ne: false },
-            $or: [
-              ...(userObjId ? [{ managerId: userObjId }, { members: userObjId }] : []),
-              ...(userTeamObjId ? [{ _id: userTeamObjId }] : []),
-            ],
-          })
-          .select('_id')
-          .lean();
-        const teamIds = managedTeams.map((t) => t._id);
-        pageFilter.$or = [
-          { teamId: { $in: teamIds } },
-          { assignedMemberId: userObjId },
-          { createdBy: userObjId },
-        ];
-      } else if (isTeamLeader && (userObjId || userTeamObjId)) {
-        pageFilter.$or = [
-          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
-          { assignedMemberId: userObjId },
-          { createdBy: userObjId },
-        ];
-      } else if (userObjId) {
-        pageFilter.$or = [
-          { assignedMemberId: userObjId },
-          { createdBy: userObjId },
-          ...(userTeamObjId ? [{ teamId: userTeamObjId }] : []),
-        ];
-      }
-    }
+    const allowedOwnerIds = await this.resolveHierarchyOwnerIds(user);
+    const pageFilter = await this.buildScopedSheetFilter(allowedOwnerIds);
 
     const [sheets, allTeams, allPageMeta, allUsers] = await Promise.all([
       this.pageModel.aggregate(
@@ -2238,11 +2276,11 @@ export class NotionPagesService implements OnModuleInit {
       return map;
     };
 
-    if (['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+    if (['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
       const [allTeams, allUsers, allSheets] = await Promise.all([
         this.teamModel.find({ isActive: true }).select('name').lean(),
         this.userModel
-          .find({ isActive: true, role: { $nin: ['SUPER_ADMIN', 'ADMIN'] } })
+          .find({ isActive: true, role: { $nin: ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'] } })
           .select('firstName lastName email role teamId')
           .lean(),
         // NO rows field — only metadata

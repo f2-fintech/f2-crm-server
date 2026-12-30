@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectModel } from '@nestjs/mongoose';
@@ -20,6 +21,8 @@ import {
   CustomerDocument,
   CustomerStatus,
 } from '../customers/schemas/customer.schema';
+import { User, UserDocument } from '../users/schemas/user.schema';
+import { Team, TeamDocument } from '../teams/schemas/team.schema';
 import { LifecycleEventsService } from '../lifecycle-events/lifecycle-events.service';
 import {
   LifecycleEventType,
@@ -32,8 +35,92 @@ export class LeadsService {
     @InjectModel(Lead.name) private leadModel: Model<LeadDocument>,
     @InjectModel(Timeline.name) private timelineModel: Model<TimelineDocument>,
     @InjectModel(Customer.name) private customerModel: Model<CustomerDocument>,
+    @InjectModel(User.name) private userModel: Model<UserDocument>,
+    @InjectModel(Team.name) private teamModel: Model<TeamDocument>,
     private readonly lifecycleEventsService: LifecycleEventsService,
   ) { }
+
+  private async resolveScopedOwnerValues(user?: any): Promise<any[] | null> {
+    if (!user) return null;
+    const role = String(user?.role || '').toUpperCase().replace(/[\s-]+/g, '_');
+    if (['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN'].includes(role)) {
+      return null;
+    }
+
+    const rawId = String(user?._id || user?.userId || user?.id || user?.sub || '').trim();
+    if (!rawId) return ['__none__'];
+
+    const allUsers = await this.userModel
+      .find({ isActive: { $ne: false } })
+      .select('_id reportsTo teamId')
+      .lean();
+
+    const childrenByManager = new Map<string, string[]>();
+    const userById = new Map<string, any>();
+    for (const u of allUsers as any[]) {
+      const uid = u?._id?.toString();
+      if (!uid) continue;
+      userById.set(uid, u);
+      const mgr = u.reportsTo ? u.reportsTo.toString() : '';
+      if (mgr) {
+        const list = childrenByManager.get(mgr) || [];
+        list.push(uid);
+        childrenByManager.set(mgr, list);
+      }
+    }
+
+    const idSet = new Set<string>([rawId]);
+    const queue: string[] = [rawId];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const childId of childrenByManager.get(curr) || []) {
+        if (!idSet.has(childId)) {
+          idSet.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+
+    // Root team managers also cover unparented direct team members
+    const selfUser = userById.get(rawId);
+    const selfReportsTo = selfUser?.reportsTo ? selfUser.reportsTo.toString() : '';
+    const selfObjId = Types.ObjectId.isValid(rawId) ? new Types.ObjectId(rawId) : null;
+    if (selfObjId) {
+      const managedTeams = await this.teamModel
+        .find({ managerId: selfObjId, isActive: { $ne: false } })
+        .select('_id members')
+        .lean();
+      for (const t of managedTeams as any[]) {
+        const tid = t._id?.toString();
+        const parentUser = selfReportsTo ? userById.get(selfReportsTo) : null;
+        if (parentUser && parentUser.teamId?.toString() === tid) continue;
+        if (Array.isArray(t.members)) {
+          for (const m of t.members) {
+            const mid = m ? m.toString() : '';
+            if (mid && !userById.get(mid)?.reportsTo) {
+              idSet.add(mid);
+            }
+          }
+        }
+      }
+    }
+
+    const out: any[] = [];
+    for (const id of idSet) {
+      out.push(id);
+      if (Types.ObjectId.isValid(id)) {
+        out.push(new Types.ObjectId(id));
+      }
+    }
+    return out;
+  }
+
+  private applyScopeFilter(baseFilter: any, scopedOwners: any[] | null): any {
+    if (!scopedOwners) return baseFilter;
+    return {
+      $and: [baseFilter, { assignedTo: { $in: scopedOwners } }],
+    };
+  }
 
   private leadsStatsCache: { timestamp: number; data: any } | null = null;
   private readonly LEADS_STATS_TTL = 45 * 1000; // 45 seconds cache
@@ -477,13 +564,51 @@ export class LeadsService {
     return finalFilter;
   }
 
-  async findAll(query: any): Promise<any> {
+  private async assertLeadAccess(lead: any, user?: any): Promise<void> {
+    if (!user) return;
+    const scopedOwners = await this.resolveScopedOwnerValues(user);
+    if (scopedOwners === null) return;
+    const ownerStr = lead?.assignedTo ? String(lead.assignedTo) : '';
+    const allowedSet = new Set(scopedOwners.map((v) => String(v)));
+    if (!ownerStr || !allowedSet.has(ownerStr)) {
+      throw new ForbiddenException(
+        'Access denied: Lead is outside your reporting scope.',
+      );
+    }
+  }
+
+  private maskCustomerName(name?: string): string {
+    const clean = (name || '').trim();
+    if (!clean) return 'Applicant';
+    return clean
+      .split(/\s+/)
+      .map((part) =>
+        part.length <= 1 ? '*' : `${part[0]}${'*'.repeat(Math.min(part.length - 1, 4))}`,
+      )
+      .join(' ');
+  }
+
+  private maskPhone(phone?: string): string {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 4) return '******';
+    return `${'*'.repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+  }
+
+  async findAll(query: any, user?: any): Promise<any> {
     const { page = 1, limit = 10 } = query;
     const parsedPage = Math.max(1, Number(page) || 1);
-    const parsedLimit = Math.max(1, Number(limit) || 10);
+    const role = String(user?.role || '').toUpperCase().replace(/[\s-]+/g, '_');
+    const maxCap = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER', 'TEAM_LEADER'].includes(role)
+      ? 1000
+      : 100;
+    const parsedLimit = Math.min(Math.max(1, Number(limit) || 10), maxCap);
     const parsedSkip = (parsedPage - 1) * parsedLimit;
 
-    const finalFilter = this.buildLeadFilter(query, false);
+    const scopedOwners = await this.resolveScopedOwnerValues(user);
+    const finalFilter = this.applyScopeFilter(
+      this.buildLeadFilter(query, false),
+      scopedOwners,
+    );
 
     const [data, total] = await Promise.all([
       this.leadModel.aggregate([
@@ -552,13 +677,15 @@ export class LeadsService {
   async addDocument(
     id: string,
     body: { type: string; url: string },
-    userId?: any,
+    user?: any,
   ): Promise<Lead> {
-    const lead = await this.leadModel.findById(id);
+    const lead = await this.leadModel.findOne({ _id: id, isDeleted: false });
     if (!lead) throw new NotFoundException('Lead not found');
+    await this.assertLeadAccess(lead, user);
 
     lead.documents.push({ type: body.type, url: body.url, verified: false });
     const savedLead = await lead.save();
+    const userId = user?._id || user?.id || user;
 
     await this.timelineModel.create({
       timelineId: 'T' + Date.now().toString(),
@@ -573,9 +700,11 @@ export class LeadsService {
     return savedLead;
   }
 
-  async convertToCustomer(id: string, userId?: any): Promise<Customer> {
-    const lead = await this.leadModel.findById(id);
+  async convertToCustomer(id: string, user?: any): Promise<Customer> {
+    const lead = await this.leadModel.findOne({ _id: id, isDeleted: false });
     if (!lead) throw new NotFoundException('Lead not found');
+    await this.assertLeadAccess(lead, user);
+    const userId = user?._id || user?.id || user;
     if (lead.status === LeadStatus.CONVERTED) {
       throw new BadRequestException('Lead is already converted to a customer');
     }
@@ -633,10 +762,12 @@ export class LeadsService {
     return savedCustomer;
   }
 
-  async getDashboardStats(query?: any): Promise<any> {
-    const baseFilter = this.buildLeadFilter(query, true);
+  async getDashboardStats(query?: any, user?: any): Promise<any> {
+    const scopedOwners = await this.resolveScopedOwnerValues(user);
+    const built = this.buildLeadFilter(query, true);
     const isUnfiltered =
-      !baseFilter.$and || baseFilter.$and.length === 0;
+      scopedOwners === null && (!built.$and || built.$and.length === 0);
+    const baseFilter = this.applyScopeFilter(built, scopedOwners);
 
     const now = Date.now();
     if (
@@ -827,13 +958,19 @@ export class LeadsService {
     return responseData;
   }
 
-  async findOne(id: string): Promise<Lead> {
+  async findOne(id: string, user?: any): Promise<Lead> {
     const lead = await this.leadModel.findOne({ _id: id, isDeleted: false });
     if (!lead) throw new NotFoundException('Lead not found');
+    await this.assertLeadAccess(lead, user);
     return lead;
   }
 
-  async update(id: string, updateData: any, userId?: any): Promise<Lead> {
+  async update(id: string, updateData: any, user?: any): Promise<Lead> {
+    const existing = await this.leadModel.findOne({ _id: id, isDeleted: false });
+    if (!existing) throw new NotFoundException('Lead not found');
+    await this.assertLeadAccess(existing, user);
+    const userId = user?._id || user?.id || user;
+
     this.filterOptionsCache = null;
     this.leadsStatsCache = null;
     const lead = await this.leadModel.findOneAndUpdate(
@@ -1242,7 +1379,7 @@ export class LeadsService {
       }));
 
     if (toInsert.length > 0) {
-      await this.timelineModel.insertMany(toInsert, { ordered: false }).catch(() => {});
+      await this.timelineModel.insertMany(toInsert, { ordered: false }).catch(() => { });
     }
   }
 
@@ -1281,6 +1418,133 @@ export class LeadsService {
    * 1) Instant (<15ms) return from RAM cache or MongoDB `timelines` if already synced
    * 2) Fetches remote OMS only on first visit or explicit Refresh (?refresh=true), then persists to MongoDB
    */
+  async trackLoanPublic(rawQuery: string) {
+    const q = String(rawQuery || '').trim();
+    if (!q || q.length < 4) {
+      throw new BadRequestException(
+        'Enter a valid Ticket ID or 10-digit Mobile Number.',
+      );
+    }
+
+    const digits = q.replace(/\D/g, '');
+    let cachedLead: any = null;
+    let ticketIdToFetch = '';
+
+    if (digits.length === 10) {
+      cachedLead = await this.leadModel
+        .findOne({
+          isDeleted: false,
+          phone: { $regex: `${digits}$` },
+        })
+        .sort({ updatedAt: -1 })
+        .select(
+          'leadId fullName phone loanType loanAmount omsTicketId omsTicketStatus omsApprovedAmount omsDisbursedAmount omsProvider omsTenure createdAt updatedAt status',
+        )
+        .lean()
+        .exec();
+      if (cachedLead?.omsTicketId) {
+        ticketIdToFetch = String(cachedLead.omsTicketId);
+      }
+    } else if (/^\d{4,8}$/.test(q)) {
+      ticketIdToFetch = q;
+      cachedLead = await this.leadModel
+        .findOne({ isDeleted: false, omsTicketId: Number(q) })
+        .select(
+          'leadId fullName phone loanType loanAmount omsTicketId omsTicketStatus omsApprovedAmount omsDisbursedAmount omsProvider omsTenure createdAt updatedAt status',
+        )
+        .lean()
+        .exec();
+    } else {
+      cachedLead = await this.leadModel
+        .findOne({ isDeleted: false, leadId: q })
+        .select(
+          'leadId fullName phone loanType loanAmount omsTicketId omsTicketStatus omsApprovedAmount omsDisbursedAmount omsProvider omsTenure createdAt updatedAt status',
+        )
+        .lean()
+        .exec();
+      if (cachedLead?.omsTicketId) {
+        ticketIdToFetch = String(cachedLead.omsTicketId);
+      }
+    }
+
+    let detailData: any = null;
+    let historyData: any[] = [];
+    if (ticketIdToFetch) {
+      const [detailRes, histRes] = await Promise.allSettled([
+        this.getOmsDetail(ticketIdToFetch, false),
+        this.getOmsHistory(ticketIdToFetch, false),
+      ]);
+      if (detailRes.status === 'fulfilled' && detailRes.value?.data) {
+        detailData = detailRes.value.data;
+      }
+      if (histRes.status === 'fulfilled' && Array.isArray(histRes.value?.data)) {
+        historyData = histRes.value.data;
+      }
+    }
+
+    if (!detailData && !cachedLead) {
+      throw new NotFoundException(
+        'No loan application found for that Ticket ID or Mobile Number.',
+      );
+    }
+
+    const d = detailData || {};
+    const sanitizedTimeline = (historyData || []).map((item: any) => ({
+      stage: item?.stage || item?.status || 'Update',
+      date: item?.date || item?.createdAt || item?.created_at || null,
+      remarks: item?.remarks || item?.note || '',
+    }));
+
+    return {
+      success: true,
+      data: {
+        ticketId: d.ticketId || ticketIdToFetch || cachedLead?.leadId || q,
+        customerName: this.maskCustomerName(
+          d.customerName || d.name || cachedLead?.fullName,
+        ),
+        customerContact: this.maskPhone(
+          d.customerContact || d.contactNo || d.phone || cachedLead?.phone,
+        ),
+        applicationAmount:
+          d.applicationAmount || d.amount || cachedLead?.loanAmount || 0,
+        approvedAmount:
+          d.approved_amount ||
+          d.approvedAmount ||
+          cachedLead?.omsApprovedAmount ||
+          null,
+        disbursedAmount:
+          d.disbursed_amount ||
+          d.disbursedAmount ||
+          cachedLead?.omsDisbursedAmount ||
+          null,
+        provider:
+          d.provider || d.bankName || cachedLead?.omsProvider || 'Partner Bank',
+        ticketStatus: String(
+          d.employeeStatus ||
+            d.status ||
+            d.ticketStatus ||
+            d.loanStatus ||
+            cachedLead?.omsTicketStatus ||
+            cachedLead?.status ||
+            'IN_PROCESS',
+        ).toUpperCase(),
+        loanType:
+          d.loanType || d.leadType || cachedLead?.loanType || 'Loan',
+        tenure: d.applicationTenure || d.tenure || cachedLead?.omsTenure || null,
+        createdAt:
+          d.applicationDate ||
+          d.createdAt ||
+          d.created_at ||
+          d.date ||
+          cachedLead?.createdAt ||
+          null,
+        updatedAt:
+          d.updatedAt || d.updated_at || cachedLead?.updatedAt || null,
+      },
+      timeline: sanitizedTimeline,
+    };
+  }
+
   async getOmsHistory(ticketId: string, refresh = false) {
     const now = Date.now();
     if (!refresh) {
@@ -1336,7 +1600,7 @@ export class LeadsService {
         const { status, data } = await this.fetchOmsEndpointWithFallback(`/api/v1/get-ticket-histories/${ticketId}`);
 
         if (data?.data && Array.isArray(data.data) && data.data.length > 0) {
-          this.saveOmsHistoriesToDb(ticketId, data.data).catch(() => {});
+          this.saveOmsHistoriesToDb(ticketId, data.data).catch(() => { });
           if (this.omsHistoryCache.size > 500) this.omsHistoryCache.clear();
           this.omsHistoryCache.set(ticketId, { data, timestamp: Date.now() });
         }
@@ -1391,7 +1655,7 @@ export class LeadsService {
             this.leadModel
               .updateMany({ omsTicketId: numericTicketId, isDeleted: false }, { $set: updateFields })
               .exec()
-              .catch(() => {});
+              .catch(() => { });
             this.leadsStatsCache = null;
           }
 

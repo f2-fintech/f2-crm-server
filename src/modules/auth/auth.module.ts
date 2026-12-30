@@ -10,6 +10,7 @@ import { JwtStrategy } from './jwt.strategy';
 
 import { User, UserSchema } from '../users/schemas/user.schema';
 import { Session, SessionSchema } from './schemas/session.schema';
+import { WebhooksModule } from '../webhooks/webhooks.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { Session, SessionSchema } from './schemas/session.schema';
       { name: User.name, schema: UserSchema },
       { name: Session.name, schema: SessionSchema },
     ]),
+    WebhooksModule,
   ],
   controllers: [AuthController],
   providers: [AuthService, JwtStrategy],

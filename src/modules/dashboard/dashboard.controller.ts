@@ -1,6 +1,8 @@
 import { Controller, Get, UseGuards, Req, Query } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { RolesGuard } from '../../common/guards/roles.guard';
 import { DashboardService } from './dashboard.service';
 
 @ApiTags('Dashboard')
@@ -49,5 +51,30 @@ export class DashboardController {
   @Get('volume-forecast')
   async getVolumeForecast() {
     return await this.dashboardService.getVolumeForecast();
+  }
+
+  @Get('executive-analytics')
+  @UseGuards(RolesGuard)
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'MANAGER', 'TEAM_LEADER')
+  async getExecutiveAnalytics(
+    @Req() req: any,
+    @Query('months') months?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('teamId') teamId?: string,
+    @Query('source') source?: string,
+  ) {
+    return await this.dashboardService.getExecutiveAnalytics(req.user, {
+      months: months !== undefined ? Number(months) : 6,
+      fromDate,
+      toDate,
+      teamId,
+      source,
+    });
+  }
+
+  @Get('mobile-home')
+  async getMobileHome(@Req() req: any) {
+    return await this.dashboardService.getMobileHome(req.user);
   }
 }

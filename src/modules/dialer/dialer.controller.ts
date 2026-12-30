@@ -21,7 +21,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 @ApiTags('Dialer')
 @ApiBearerAuth()
 @UseGuards(AuthGuard('jwt'), RolesGuard)
-@Roles('SUPER_ADMIN', 'ADMIN')
+@Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
 @Controller('dialer')
 export class DialerController {
   constructor(private readonly dialerService: DialerService) {}

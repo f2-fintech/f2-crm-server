@@ -22,7 +22,7 @@ const MIME_XLSX =
 @ApiTags('F2 Tickets (MIS)')
 @ApiBearerAuth()
 @UseGuards(AuthGuard('jwt'), RolesGuard)
-@Roles('SUPER_ADMIN', 'ADMIN')
+@Roles('SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN')
 @Controller('drive-directory/f2-tickets')
 export class F2TicketsController {
   constructor(private readonly f2Service: F2TicketsService) {}

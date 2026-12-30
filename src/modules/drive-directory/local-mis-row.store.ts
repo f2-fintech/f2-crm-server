@@ -674,4 +674,20 @@ export class LocalMisRowStore implements OnModuleInit, OnModuleDestroy {
       .all(edLike, edLike, eaLike, qLike, qLike, cap)
       .map((r) => this.hydrateJoinedRow(r));
   }
+
+  findDisbursedRows(limit = 500): LocalMisRow[] {
+    if (!this.db) return [];
+    const cap = Math.min(Math.max(1, Number(limit) || 500), 2000);
+    return this.db
+      .prepare(
+        `SELECT r.*, m.fileName, m.sourceId, m.folderPath, m.headersJson
+         FROM mis_rows r
+         JOIN mis_tab_meta m ON r.metaId = m.id
+         WHERE LOWER(COALESCE(r.statusVal, '')) LIKE '%disburs%'
+         ORDER BY r.id DESC
+         LIMIT ?`,
+      )
+      .all(cap)
+      .map((r) => this.hydrateJoinedRow(r));
+  }
 }

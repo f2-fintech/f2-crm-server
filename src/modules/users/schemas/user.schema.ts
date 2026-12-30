@@ -66,6 +66,7 @@ export class User {
     enum: [
       'SUPER_ADMIN',
       'ADMIN',
+      'SUB_ADMIN',
       'MANAGER',
       'TEAM_LEADER',
       'EMPLOYEE',
@@ -143,6 +144,12 @@ export class User {
     default: false,
   })
   isLocked: boolean;
+
+  @Prop({
+    type: Date,
+    default: null,
+  })
+  lockedUntil: Date | null;
 
   @Prop({ type: Object, default: {} })
   address: {

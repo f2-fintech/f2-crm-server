@@ -31,11 +31,12 @@ export class CreateFollowUpDto {
   @IsMongoId()
   applicationId?: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: '6878c34fdcc72b12f53e4321',
   })
+  @IsOptional()
   @IsMongoId()
-  assignedTo: string;
+  assignedTo?: string;
 
   @ApiProperty({
     example: '2026-07-20',
