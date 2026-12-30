@@ -75,6 +75,20 @@ const NEGATIVE_DISP_REGEX =
 
 @Injectable()
 export class FollowUpsService {
+  private unifiedCacheMap = new Map<
+    string,
+    { data: UnifiedFollowUpItem[]; timestamp: number }
+  >();
+  private unifiedInFlightMap = new Map<
+    string,
+    Promise<UnifiedFollowUpItem[]>
+  >();
+  private readonly FOLLOWUPS_CACHE_TTL = 45 * 1000; // 45s cache + mutation invalidation
+
+  private invalidateFollowUpsCache() {
+    this.unifiedCacheMap.clear();
+  }
+
   constructor(
     @InjectModel(FollowUp.name)
     private readonly followUpModel: Model<FollowUpDocument>,
@@ -295,6 +309,7 @@ export class FollowUpsService {
     });
 
     await followUp.save();
+    this.invalidateFollowUpsCache();
 
     return {
       success: true,
@@ -377,7 +392,6 @@ export class FollowUpsService {
       this.notionPageModel.aggregate(
         [
           { $match: pageFilter },
-          { $sort: { updatedAt: -1 } },
           {
             $project: {
               title: 1,
@@ -650,6 +664,40 @@ export class FollowUpsService {
 
   private async getUnifiedFollowUps(user?: any): Promise<UnifiedFollowUpItem[]> {
     const scope = await this.resolveHierarchyScope(user);
+    const cacheKey = scope.isGlobalAdmin
+      ? 'GLOBAL'
+      : `SCOPED_${String(user?._id || user?.userId || user?.id || 'anon')}`;
+
+    const cached = this.unifiedCacheMap.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < this.FOLLOWUPS_CACHE_TTL) {
+      return cached.data;
+    }
+
+    let inFlight = this.unifiedInFlightMap.get(cacheKey);
+    if (!inFlight) {
+      inFlight = this.loadUnifiedFollowUps(scope)
+        .then((items) => {
+          this.unifiedCacheMap.set(cacheKey, {
+            data: items,
+            timestamp: Date.now(),
+          });
+          return items;
+        })
+        .finally(() => {
+          this.unifiedInFlightMap.delete(cacheKey);
+        });
+      this.unifiedInFlightMap.set(cacheKey, inFlight);
+    }
+
+    return inFlight;
+  }
+
+  private async loadUnifiedFollowUps(scope: {
+    isGlobalAdmin: boolean;
+    allowedIdStrings: Set<string> | null;
+    allowedOwnerValues: any[] | null;
+    allowedAgentKeywords: Set<string>;
+  }): Promise<UnifiedFollowUpItem[]> {
     const overridesMap = this.powerDialStore.getFollowUpOverridesMap();
 
     const crmFilter = this.applyScope(
@@ -966,6 +1014,7 @@ export class FollowUpsService {
         followUpTime: updateFollowUpDto.followUpTime || '',
         remarks: updateFollowUpDto.remarks,
       });
+      this.invalidateFollowUpsCache();
       return {
         success: true,
         message: 'Follow Up updated successfully.',
@@ -1004,6 +1053,7 @@ export class FollowUpsService {
       { new: true, runValidators: true },
     );
 
+    this.invalidateFollowUpsCache();
     return {
       success: true,
       message: 'Follow Up updated successfully.',
@@ -1014,6 +1064,7 @@ export class FollowUpsService {
   async remove(id: string) {
     if (this.isVirtualId(id)) {
       this.powerDialStore.upsertFollowUpOverride(id, { isDeleted: 1 });
+      this.invalidateFollowUpsCache();
       return {
         success: true,
         message: 'Follow Up deleted successfully.',
@@ -1030,6 +1081,7 @@ export class FollowUpsService {
     }
 
     await this.followUpModel.findByIdAndUpdate(id, { isDeleted: true });
+    this.invalidateFollowUpsCache();
 
     return {
       success: true,
@@ -1040,6 +1092,7 @@ export class FollowUpsService {
   async changeStatus(id: string, status: FollowUpStatus) {
     if (this.isVirtualId(id)) {
       const saved = this.powerDialStore.upsertFollowUpOverride(id, { status });
+      this.invalidateFollowUpsCache();
       return {
         success: true,
         message: 'Follow Up status updated successfully.',
@@ -1058,6 +1111,7 @@ export class FollowUpsService {
 
     followUp.status = status;
     await followUp.save();
+    this.invalidateFollowUpsCache();
 
     return {
       success: true,
