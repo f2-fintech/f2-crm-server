@@ -562,55 +562,104 @@ export class DriveAllocationService {
   }
 
   /**
-   * Parse simple CSV text into array of rows
+   * Parse RFC-4180 CSV text into headers and row objects.
+   * Supports multi-line quoted cells (e.g. newlines inside headers),
+   * escaped double-quotes (""), and apostrophes (') without breaking columns.
    */
   private parseCsv(text: string): { headers: string[]; rows: any[] } {
-    const lines = text
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-    if (lines.length === 0) return { headers: [], rows: [] };
+    if (!text) return { headers: [], rows: [] };
 
-    const parseLine = (line: string): string[] => {
-      if (!line.includes('"') && !line.includes("'")) {
-        return line.split(',').map((s) => s.trim());
-      }
-      const result: string[] = [];
-      let current = '';
-      let inQuotes = false;
-      for (let i = 0; i < line.length; i++) {
-        const char = line[i];
-        if (char === '"' || char === "'") {
-          inQuotes = !inQuotes;
-        } else if (char === ',' && !inQuotes) {
-          result.push(current.trim());
-          current = '';
-        } else {
-          current += char;
-        }
-      }
-      result.push(current.trim());
-      return result;
+    const parsedRows: string[][] = [];
+    const len = text.length;
+    let i = text.charCodeAt(0) === 0xfeff ? 1 : 0; // Strip UTF-8 BOM if present
+    let currentRow: string[] = [];
+    let fieldStart = i;
+    let quotedBuf = '';
+    let inQuotes = false;
+    let wasQuoted = false;
+
+    const pushField = (endIdx: number) => {
+      const raw = wasQuoted
+        ? quotedBuf + text.slice(fieldStart, endIdx)
+        : text.slice(fieldStart, endIdx);
+      currentRow.push(raw.trim());
+      quotedBuf = '';
+      wasQuoted = false;
+      inQuotes = false;
     };
 
-    const headers = parseLine(lines[0]).map((h) =>
-      h.replace(/^["']|["']$/g, '').trim(),
-    );
-    const rows: any[] = [];
+    const pushRow = () => {
+      if (currentRow.some((cell) => cell.length > 0)) {
+        parsedRows.push(currentRow);
+      }
+      currentRow = [];
+    };
 
-    for (let i = 1; i < lines.length; i++) {
-      const lineStr = lines[i]?.trim();
-      if (!lineStr) continue;
+    for (; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (inQuotes) {
+        if (code === 34) {
+          // '"'
+          if (i + 1 < len && text.charCodeAt(i + 1) === 34) {
+            quotedBuf += text.slice(fieldStart, i) + '"';
+            i++;
+            fieldStart = i + 1;
+          } else {
+            inQuotes = false;
+            quotedBuf += text.slice(fieldStart, i);
+            fieldStart = i + 1;
+          }
+        }
+      } else if (
+        code === 34 &&
+        !wasQuoted &&
+        text.slice(fieldStart, i).trim().length === 0
+      ) {
+        inQuotes = true;
+        wasQuoted = true;
+        quotedBuf = '';
+        fieldStart = i + 1;
+      } else if (code === 44) {
+        // ','
+        pushField(i);
+        fieldStart = i + 1;
+      } else if (code === 13 || code === 10) {
+        // '\r' or '\n'
+        pushField(i);
+        if (code === 13 && i + 1 < len && text.charCodeAt(i + 1) === 10) {
+          i++;
+        }
+        pushRow();
+        fieldStart = i + 1;
+      }
+    }
 
-      const values = parseLine(lineStr).map((v) =>
-        v.replace(/^["']|["']$/g, '').trim(),
-      );
-      if (values.every((v) => !v)) continue;
+    if (
+      fieldStart <= len &&
+      (currentRow.length > 0 || fieldStart < len || wasQuoted)
+    ) {
+      pushField(len);
+      pushRow();
+    }
 
+    if (parsedRows.length === 0) return { headers: [], rows: [] };
+
+    const seenHeaders = new Map<string, number>();
+    const headers = parsedRows[0].map((rawH, idx) => {
+      const normalized = rawH.replace(/\s+/g, ' ').trim();
+      const base = normalized || `Column ${idx + 1}`;
+      const count = seenHeaders.get(base) || 0;
+      seenHeaders.set(base, count + 1);
+      return count === 0 ? base : `${base} (${count + 1})`;
+    });
+
+    const rows: Record<string, any>[] = [];
+    for (let r = 1; r < parsedRows.length; r++) {
+      const values = parsedRows[r];
       const obj: Record<string, any> = {};
-      headers.forEach((h, idx) => {
-        obj[h] = values[idx] || '';
-      });
+      for (let idx = 0; idx < headers.length; idx++) {
+        obj[headers[idx]] = values[idx] || '';
+      }
       rows.push(obj);
     }
 
