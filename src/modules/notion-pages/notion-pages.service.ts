@@ -28,9 +28,27 @@ export class NotionPagesService implements OnModuleInit {
     private readonly mailService: MailService,
   ) { }
 
-  private remarksCacheMap = new Map<string, { data: any[]; timestamp: number }>();
+  private remarksCacheMap = new Map<
+    string,
+    { data: any[]; timestamp: number; stale?: boolean }
+  >();
   private remarksInFlightMap = new Map<string, Promise<any[]>>();
-  private readonly REMARKS_CACHE_TTL = 300 * 1000; // 5 minutes in-memory cache with auto-invalidation
+  private remarksLastRebuildAt = new Map<string, number>();
+  private readonly REMARKS_CACHE_TTL = 300 * 1000; // 5 minutes in-memory cache with SWR
+  private readonly REMARKS_REBUILD_COOLDOWN = 30 * 1000; // Minimum 30s between heavy rebuilds
+
+  private assignmentLogsCacheMap = new Map<
+    string,
+    {
+      allLogs: any[];
+      usersList: any[];
+      teams: string[];
+      timestamp: number;
+      stale?: boolean;
+    }
+  >();
+  private assignmentLogsInFlightMap = new Map<string, Promise<any>>();
+  private readonly ASSIGNMENT_LOGS_TTL = 60 * 1000;
 
   private treeCacheMap = new Map<string, { data: any; timestamp: number }>();
   private readonly TREE_CACHE_TTL = 45 * 1000; // 45 seconds cache for instant tree loading
@@ -38,14 +56,23 @@ export class NotionPagesService implements OnModuleInit {
   private dashboardStatsCacheMap = new Map<string, { data: any; timestamp: number }>();
   private readonly DASHBOARD_STATS_TTL = 45 * 1000; // 45 seconds cache for ultra-fast dashboard
 
+  private markRemarksCachesStale() {
+    for (const entry of this.remarksCacheMap.values()) {
+      entry.stale = true;
+    }
+    for (const entry of this.assignmentLogsCacheMap.values()) {
+      entry.stale = true;
+    }
+  }
+
   public invalidateCache() {
-    this.remarksCacheMap.clear();
+    this.markRemarksCachesStale();
     this.treeCacheMap.clear();
     this.dashboardStatsCacheMap.clear();
   }
 
   public invalidateRemarksCache() {
-    this.remarksCacheMap.clear();
+    this.markRemarksCachesStale();
     this.treeCacheMap.clear();
     this.dashboardStatsCacheMap.clear();
   }
@@ -1588,17 +1615,28 @@ export class NotionPagesService implements OnModuleInit {
     const now = Date.now();
     let result: any[];
 
-    if (cached && now - cached.timestamp < this.REMARKS_CACHE_TTL) {
-      result = cached.data;
-    } else {
+    const triggerRemarksRefresh = () => {
       let inFlight = this.remarksInFlightMap.get(cacheKey);
       if (!inFlight) {
+        this.remarksLastRebuildAt.set(cacheKey, Date.now());
         inFlight = this.loadRemarksData(pageFilter, cacheKey).finally(() => {
           this.remarksInFlightMap.delete(cacheKey);
         });
         this.remarksInFlightMap.set(cacheKey, inFlight);
       }
-      result = await inFlight;
+      return inFlight;
+    };
+
+    if (cached) {
+      result = cached.data;
+      const isExpired = cached.stale || now - cached.timestamp >= this.REMARKS_CACHE_TTL;
+      const lastRebuild = this.remarksLastRebuildAt.get(cacheKey) || 0;
+      if (isExpired && now - lastRebuild >= this.REMARKS_REBUILD_COOLDOWN) {
+        // Stale-while-revalidate: return cached snapshot immediately and refresh in background
+        triggerRemarksRefresh().catch(() => {});
+      }
+    } else {
+      result = await triggerRemarksRefresh();
     }
 
     // If options with page or limit are provided, return structured pagination
@@ -1641,50 +1679,8 @@ export class NotionPagesService implements OnModuleInit {
   private async loadRemarksData(pageFilter: any, cacheKey: string): Promise<any[]> {
     const REMARK_KEYWORDS = ['remark', 'feedback', 'comment', 'note'];
 
-    const [rawPages, allTeams, allPageMeta, allUsers] = await Promise.all([
-      this.pageModel.aggregate(
-        [
-          { $match: pageFilter },
-          {
-            $project: {
-              title: 1,
-              columns: 1,
-              createdAt: 1,
-              updatedAt: 1,
-              parentPageId: 1,
-              teamId: 1,
-              assignedMemberId: 1,
-              createdBy: 1,
-              assignmentLogs: 1,
-              totalRows: { $size: { $ifNull: ['$rows', []] } },
-              workedRows: {
-                $filter: {
-                  input: { $ifNull: ['$rows', []] },
-                  as: 'row',
-                  cond: this.buildWorkedRowCond('row'),
-                },
-              },
-            },
-          },
-          {
-            $project: {
-              title: 1,
-              columns: 1,
-              createdAt: 1,
-              updatedAt: 1,
-              parentPageId: 1,
-              teamId: 1,
-              assignedMemberId: 1,
-              createdBy: 1,
-              assignmentLogs: 1,
-              totalRows: 1,
-              remarksFilled: { $size: '$workedRows' },
-              workedSlice: { $slice: ['$workedRows', 80] },
-            },
-          },
-        ],
-        { allowDiskUse: true },
-      ),
+    const [matchedIdDocs, allTeams, allPageMeta, allUsers] = await Promise.all([
+      this.pageModel.find(pageFilter).select('_id').lean(),
       this.teamModel.find().select('name managerId members').lean(),
       this.pageModel
         .find({ isDeleted: { $ne: true } })
@@ -1692,6 +1688,61 @@ export class NotionPagesService implements OnModuleInit {
         .lean(),
       this.userModel.find().select('_id firstName lastName teamId role createdAt').lean(),
     ]);
+
+    const BATCH_SIZE = 25;
+    const CONCURRENCY = 2;
+    const idBatches: any[][] = [];
+    for (let i = 0; i < (matchedIdDocs || []).length; i += BATCH_SIZE) {
+      idBatches.push(
+        matchedIdDocs.slice(i, i + BATCH_SIZE).map((d: any) => d._id),
+      );
+    }
+
+    const rawPages: any[] = [];
+    for (let i = 0; i < idBatches.length; i += CONCURRENCY) {
+      const batchGroup = idBatches.slice(i, i + CONCURRENCY);
+      const batchResults = await Promise.all(
+        batchGroup.map((batchIds) =>
+          this.pageModel.aggregate([
+            { $match: { _id: { $in: batchIds } } },
+            {
+              $project: {
+                title: 1,
+                columns: 1,
+                createdAt: 1,
+                updatedAt: 1,
+                parentPageId: 1,
+                teamId: 1,
+                assignedMemberId: 1,
+                createdBy: 1,
+                assignmentLogs: 1,
+                totalRows: { $size: { $ifNull: ['$rows', []] } },
+                workedSummary: {
+                  $let: {
+                    vars: {
+                      worked: {
+                        $filter: {
+                          input: { $ifNull: ['$rows', []] },
+                          as: 'row',
+                          cond: this.buildWorkedRowCond('row'),
+                        },
+                      },
+                    },
+                    in: {
+                      filled: { $size: '$$worked' },
+                      slice: { $slice: ['$$worked', 80] },
+                    },
+                  },
+                },
+              },
+            },
+          ]),
+        ),
+      );
+      for (const rows of batchResults) {
+        rawPages.push(...rows);
+      }
+    }
 
     const teamNameById = new Map<string, string>();
     const memberTeamNameByUserId = new Map<string, string>();
@@ -1790,7 +1841,7 @@ export class NotionPagesService implements OnModuleInit {
         if (!remarkKeys.includes('feedback_notes')) remarkKeys.push('feedback_notes');
 
         const mappedRows: any[] = [];
-        for (const row of page.workedSlice || []) {
+        for (const row of page.workedSummary?.slice || []) {
           if (!row || typeof row !== 'object') continue;
           const readable: Record<string, any> = { _rowId: String(row.id || '') };
           Object.entries(row).forEach(([key, value]) => {
@@ -1813,7 +1864,7 @@ export class NotionPagesService implements OnModuleInit {
         }
 
         const totalRows = page.totalRows || 0;
-        const remarksFilled = page.remarksFilled || 0;
+        const remarksFilled = page.workedSummary?.filled || 0;
         const remarksEmpty = Math.max(0, totalRows - remarksFilled);
 
         const rawAssignLogs = Array.isArray(page.assignmentLogs) ? page.assignmentLogs : [];
@@ -1851,7 +1902,11 @@ export class NotionPagesService implements OnModuleInit {
       return tb - ta;
     });
 
-    this.remarksCacheMap.set(cacheKey, { data: result, timestamp: Date.now() });
+    this.remarksCacheMap.set(cacheKey, {
+      data: result,
+      timestamp: Date.now(),
+      stale: false,
+    });
     return result;
   }
 
@@ -1936,10 +1991,32 @@ export class NotionPagesService implements OnModuleInit {
       }
     }
 
-    const [sheets, allTeams, allPageMeta, allUsers] = await Promise.all([
-      this.pageModel.aggregate(
-        [
-          { $match: pageFilter },
+    const cacheKey = isAdmin ? 'ALL' : `${rawRole}_${user?._id || 'anon'}`;
+    const cached = this.assignmentLogsCacheMap.get(cacheKey);
+    const now = Date.now();
+
+    const loadAssignmentLogsBase = async () => {
+      const [matchedIdDocs, allTeams, allPageMeta, allUsers] = await Promise.all([
+        this.pageModel.find(pageFilter).select('_id').lean(),
+        this.teamModel.find().select('name managerId members').lean(),
+        this.pageModel
+          .find({ isDeleted: { $ne: true } })
+          .select('_id title parentPageId assignedMemberId teamId')
+          .lean(),
+        this.userModel
+          .find({ isActive: { $ne: false } })
+          .select('_id firstName lastName email role teamId createdAt')
+          .lean(),
+      ]);
+
+      const BATCH_SIZE = 40;
+      const sheets: any[] = [];
+      for (let i = 0; i < (matchedIdDocs || []).length; i += BATCH_SIZE) {
+        const batchIds = matchedIdDocs
+          .slice(i, i + BATCH_SIZE)
+          .map((d: any) => d._id);
+        const rows = await this.pageModel.aggregate([
+          { $match: { _id: { $in: batchIds } } },
           {
             $project: {
               title: 1,
@@ -1953,19 +2030,16 @@ export class NotionPagesService implements OnModuleInit {
               totalRows: { $size: { $ifNull: ['$rows', []] } },
             },
           },
-        ],
-        { allowDiskUse: true },
-      ),
-      this.teamModel.find().select('name managerId members').lean(),
-      this.pageModel
-        .find({ isDeleted: { $ne: true } })
-        .select('_id title parentPageId assignedMemberId teamId')
-        .lean(),
-      this.userModel
-        .find({ isActive: { $ne: false } })
-        .select('_id firstName lastName email role teamId createdAt')
-        .lean(),
-    ]);
+        ]);
+        sheets.push(...rows);
+      }
+
+      return { sheets, allTeams, allPageMeta, allUsers };
+    };
+
+    const buildAssignmentLogsSnapshot = async () => {
+      const { sheets, allTeams, allPageMeta, allUsers } =
+        await loadAssignmentLogsBase();
 
     const teamNameById = new Map<string, string>();
     const memberTeamNameByUserId = new Map<string, string>();
@@ -2106,7 +2180,60 @@ export class NotionPagesService implements OnModuleInit {
       }
     }
 
-    let filtered = [...allLogs];
+      const usersList = Array.from(userById.values())
+        .map((u) => ({
+          _id: u._id,
+          name: u.name,
+          role: u.role,
+          createdAt: u.createdAt,
+          sheetsCount: sheetsCountByUser.get(u._id) || 0,
+          leadsCount: leadsCountByUser.get(u._id) || 0,
+        }))
+        .sort((a, b) => {
+          const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+          const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+          return tb - ta;
+        });
+
+      const snapshot = {
+        allLogs,
+        usersList,
+        teams: Array.from(teamsSet).sort(),
+        timestamp: Date.now(),
+        stale: false,
+      };
+      this.assignmentLogsCacheMap.set(cacheKey, snapshot);
+      return snapshot;
+    };
+
+    const triggerLogsRefresh = () => {
+      let inFlight = this.assignmentLogsInFlightMap.get(cacheKey);
+      if (!inFlight) {
+        inFlight = buildAssignmentLogsSnapshot().finally(() => {
+          this.assignmentLogsInFlightMap.delete(cacheKey);
+        });
+        this.assignmentLogsInFlightMap.set(cacheKey, inFlight);
+      }
+      return inFlight;
+    };
+
+    let baseSnapshot: {
+      allLogs: any[];
+      usersList: any[];
+      teams: string[];
+      timestamp: number;
+      stale?: boolean;
+    };
+    if (cached) {
+      baseSnapshot = cached;
+      if (cached.stale || now - cached.timestamp >= this.ASSIGNMENT_LOGS_TTL) {
+        triggerLogsRefresh().catch(() => {});
+      }
+    } else {
+      baseSnapshot = await triggerLogsRefresh();
+    }
+
+    let filtered = [...baseSnapshot.allLogs];
 
     if (options?.userId && options.userId !== 'ALL') {
       filtered = filtered.filter((l) => l.assignedToId === options.userId);
@@ -2163,22 +2290,6 @@ export class NotionPagesService implements OnModuleInit {
     const safePage = Math.min(page, totalPages);
     const paginatedLogs = filtered.slice((safePage - 1) * limit, safePage * limit);
 
-    // Sort users recent-to-oldest by user creation date so newly created users appear first
-    const usersList = Array.from(userById.values())
-      .map((u) => ({
-        _id: u._id,
-        name: u.name,
-        role: u.role,
-        createdAt: u.createdAt,
-        sheetsCount: sheetsCountByUser.get(u._id) || 0,
-        leadsCount: leadsCountByUser.get(u._id) || 0,
-      }))
-      .sort((a, b) => {
-        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return tb - ta;
-      });
-
     return {
       data: paginatedLogs,
       pagination: {
@@ -2194,8 +2305,8 @@ export class NotionPagesService implements OnModuleInit {
         totalLeadsAssigned,
         uniqueUsersCount,
       },
-      users: usersList,
-      teams: Array.from(teamsSet).sort(),
+      users: baseSnapshot.usersList,
+      teams: baseSnapshot.teams,
     };
   }
 
